@@ -1,0 +1,25 @@
+{
+  "egressId": "<your-egress-id>",
+  "transport": "http-connect",
+  "host": "<proxy-ipv4>",
+  "port": 8080,
+  "expectedIp": "<expected-exit-ipv4>",
+  "locale": "en-US",
+  "timezone": "America/Los_Angeles",
+  "label": "<your-egress-label>",
+  "country": "US",
+  "exits": {
+    "<secondary-socks5-egress-id>": {
+      "transport": "socks5",
+      "host": "<socks5-proxy-ipv4>",
+      "port": 1080,
+      "expectedIp": "<expected-socks5-exit-ipv4>",
+      "username": "<your-socks-username>",
+      "password": "<your-socks-password>",
+      "locale": "en-US",
+      "timezone": "UTC",
+      "label": "<secondary-egress-label>",
+      "country": "JP"
+    }
+  }
+}

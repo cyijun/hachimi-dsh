@@ -1,0 +1,27 @@
+# Ready-to-merge Cordis patch snippet for `~/.dsh/profiles/acp/cordis.patch.yml`
+# Target DSH version: @deepseek-ai/dsh@0.3.0-rc.4 (profile: acp)
+#
+# 说明：
+#   1. 不要直接覆盖已有自定义项；请将以下两条合并到 `~/.dsh/profiles/acp/cordis.patch.yml` 的顶层 YAML 数组中。
+#   2. 本机已登录 DeepSeek Account 时，`deepseek-account` 下可枚举 `deepseek-flash`（DeepSeek-V4.1-Flash）
+#      与 `deepseek-v4-pro`（DeepSeek-V4-Pro），可与 `hachimi/*` 在同一会话内自由往返切换；
+#      若改用 DeepSeek API Key，可将 provider/model 改为 `deepseek-official` / `deepseek-v4-flash`。
+#   3. 保持 `permissionMode: ask`（推荐），所有本地写文件、命令执行、非只读 MCP 工具都会先经由
+#      ACP `session/request_permission` 在 Orca 中弹窗审批。
+
+- id: acp
+  disabled: true
+
+- insert:
+    - id: dsh-hachimi-acp
+      name: /path/to/hachimi-dsh/packages/dsh-hachimi/index.mjs
+      inject: [acpAppStartup]
+      config:
+        provider: deepseek-account
+        model: deepseek-flash
+        permissionMode: ask
+        # 可选覆盖（默认解析顺序：会话显式覆盖 > ~/.hachimi/state/active-account.json > config.account / HACHIMI_ACCOUNT > 首个已登录账号）：
+        # hachimiRoot: /Users/<you>/.hachimi
+        # account: your-account@example.com
+        # egressId: <your-egress-id>
+        # stateDir: /Users/<you>/.dsh/state/hachimi-sessions

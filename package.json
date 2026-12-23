@@ -1,0 +1,20 @@
+{
+  "name": "hachimi-dsh",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Standalone Janus gem runtime and DSH 0.3.0-rc.4 ACP Cordis plugin for Orca",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "test": "node --test tests/unit/*.test.mjs tests/gem-runtime/*.test.mjs tests/integration/*.test.mjs",
+    "test:unit": "node --test tests/unit/*.test.mjs",
+    "test:gem": "node --test tests/gem-runtime/*.test.mjs",
+    "test:acp": "node --test tests/integration/*.test.mjs",
+    "check": "node --check packages/dsh-hachimi/*.mjs"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

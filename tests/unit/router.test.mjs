@@ -1,0 +1,508 @@
+import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { createHachimiAcpRouter } from '../../packages/dsh-hachimi/router.mjs';
+import { queryHachimiQuota, resolveEffectiveGemAccount } from '../../packages/dsh-hachimi/quota.mjs';
+import { createSessionStore } from '../../packages/dsh-hachimi/session.mjs';
+import {
+  readActiveAccount,
+  writeActiveAccount,
+  writeGemAuth,
+} from '../../packages/gem-runtime/index.ts';
+
+function createMockHarness({ runnerFactory, quotaFn, config = {} } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), 'hachimi-router-'));
+  const sessionStore = createSessionStore(join(dir, 'sessions'));
+
+  let clientInCtrl;
+  const clientToAgent = new ReadableStream({
+    start(c) {
+      clientInCtrl = c;
+    },
+  });
+
+  const receivedByClient = [];
+  const clientWaiters = [];
+  const agentToClient = new WritableStream({
+    write(msg) {
+      receivedByClient.push(msg);
+      for (let i = clientWaiters.length - 1; i >= 0; i--) {
+        if (clientWaiters[i].pred(msg)) {
+          const w = clientWaiters.splice(i, 1)[0];
+          w.resolve(msg);
+        }
+      }
+    },
+  });
+
+  const router = createHachimiAcpRouter({
+    wire: { readable: clientToAgent, writable: agentToClient },
+    config: { permissionMode: 'ask', ...config },
+    sessionStore,
+    runnerFactory,
+    quotaFn,
+    cancelDrainMs: 200,
+  });
+
+  // Minimal fake downstream dsh-acp loop
+  const dshWriter = router.writable.getWriter();
+  const dshReceived = [];
+  const dshModels = new Map();
+  (async () => {
+    const reader = router.readable.getReader();
+    try {
+      while (true) {
+        const { done, value: msg } = await reader.read();
+        if (done) break;
+        dshReceived.push(msg);
+        if (msg.method === 'initialize') {
+          await dshWriter.write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: 1,
+              agentCapabilities: { promptCapabilities: { image: false } },
+            },
+          });
+        } else if (msg.method === 'session/new') {
+          const sid = 'sess-mock-1';
+          dshModels.set(sid, '["hachimi","carbon"]');
+          await dshWriter.write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              sessionId: sid,
+              configOptions: [
+                { id: 'model', currentValue: '["hachimi","carbon"]' },
+                { id: 'reasoning_effort', currentValue: 'high' },
+              ],
+            },
+          });
+        } else if (msg.method === 'session/resume') {
+          const sid = msg.params.sessionId;
+          await dshWriter.write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              configOptions: [
+                { id: 'model', currentValue: dshModels.get(sid) || '["hachimi","carbon"]' },
+                { id: 'reasoning_effort', currentValue: 'medium' },
+              ],
+            },
+          });
+        } else if (msg.method === 'session/set_config_option') {
+          const sid = msg.params.sessionId;
+          if (msg.params.configId === 'model') dshModels.set(sid, msg.params.value);
+          await dshWriter.write({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              configOptions: [
+                { id: 'model', currentValue: dshModels.get(sid) || '["hachimi","carbon"]' },
+                { id: 'reasoning_effort', currentValue: msg.params.configId === 'reasoning_effort' ? msg.params.value : 'high' },
+              ],
+            },
+          });
+        } else if (msg.method === 'session/close') {
+          await dshWriter.write({ jsonrpc: '2.0', id: msg.id, result: {} });
+        }
+      }
+    } catch {}
+  })();
+
+  function send(msg) {
+    clientInCtrl.enqueue(msg);
+  }
+
+  function waitFor(pred, timeoutMs = 3000) {
+    const existing = receivedByClient.find(pred);
+    if (existing) return Promise.resolve(existing);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('Timed out waiting for ACP message')), timeoutMs);
+      clientWaiters.push({
+        pred,
+        resolve(m) {
+          clearTimeout(timer);
+          resolve(m);
+        },
+      });
+    });
+  }
+
+  async function cleanup() {
+    try {
+      clientInCtrl.close();
+    } catch {}
+    await router.closeAll();
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  return { send, waitFor, receivedByClient, dshReceived, sessionStore, router, cleanup };
+}
+
+describe('router.mjs: lifecycle, cancellation, stale frame drop, /hachimi-quota, and errors', () => {
+  it('patches initialize capabilities, translates session/load, and handles /hachimi-quota without calling startTurn', async () => {
+    let startTurnCalls = 0;
+    const h = createMockHarness({
+      runnerFactory: () => ({
+        startTurn: async () => {
+          startTurnCalls++;
+        },
+        close: () => {},
+      }),
+      quotaFn: async ({ force }) => ({
+        ok: true,
+        text: `### Hachimi Gemini Quota\n- Force: ${force}\n- 5h: 12%`,
+      }),
+    });
+
+    try {
+      h.send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {} } });
+      const initRes = await h.waitFor((m) => m.id === 1);
+      assert.equal(initRes.result.agentCapabilities.promptCapabilities.image, true);
+      assert.equal(initRes.result.agentCapabilities.loadSession, true);
+
+      h.send({ jsonrpc: '2.0', id: 2, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+      const newRes = await h.waitFor((m) => m.id === 2);
+      const sid = newRes.result.sessionId;
+
+      // /hachimi-quota should emit formatted quota and NEVER call runner.startTurn
+      h.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-quota --force' }] },
+      });
+      const qRes = await h.waitFor((m) => m.id === 3);
+      assert.equal(qRes.result.stopReason, 'end_turn');
+      assert.equal(startTurnCalls, 0);
+      const quotaChunk = h.receivedByClient.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('Hachimi Gemini Quota'),
+      );
+      assert.ok(quotaChunk);
+      assert.match(quotaChunk.params.update.content.text, /Force: true/);
+
+      // session/load translates to session/resume downstream
+      h.send({ jsonrpc: '2.0', id: 4, method: 'session/load', params: { sessionId: sid, cwd: '/tmp', mcpServers: [] } });
+      const loadRes = await h.waitFor((m) => m.id === 4);
+      assert.ok(Array.isArray(loadRes.result.configOptions));
+      assert.ok(h.dshReceived.some((m) => m.id === 4 && m.method === 'session/resume'));
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('cancels mid-turn cleanly, invokes softInterrupt, suppresses late trailing chunks, and surfaces turn errors', async () => {
+    let interruptCount = 0;
+    let savedOnEvent = null;
+    const h = createMockHarness({
+      runnerFactory: ({ onEvent }) => {
+        savedOnEvent = onEvent;
+        return {
+          async startTurn(env) {
+            const text = env.message.content[0].text;
+            if (text === 'slow') {
+              onEvent({ type: 'text_delta', delta: 'chunk-1' });
+            } else if (text === 'fail') {
+              onEvent({ type: 'result', is_error: true, errors: ['Gemini: upstream quota exceeded'] });
+            }
+          },
+          async softInterrupt() {
+            interruptCount++;
+            // Simulate a late rogue chunk arriving during/after interrupt
+            savedOnEvent({ type: 'text_delta', delta: 'STALE_CHUNK_MUST_BE_DROPPED' });
+            return true;
+          },
+          close() {},
+        };
+      },
+    });
+
+    try {
+      h.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+      const sid = (await h.waitFor((m) => m.id === 1)).result.sessionId;
+
+      h.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'slow' }] },
+      });
+      await h.waitFor((m) => m.method === 'session/update' && m.params?.update?.content?.text === 'chunk-1');
+
+      // Send session/cancel mid-turn
+      h.send({ jsonrpc: '2.0', method: 'session/cancel', params: { sessionId: sid } });
+      const cancelRes = await h.waitFor((m) => m.id === 2);
+      assert.equal(cancelRes.result.stopReason, 'cancelled');
+      assert.equal(interruptCount, 1);
+
+      // Emit another stale chunk after cancellation
+      savedOnEvent({ type: 'text_delta', delta: 'ANOTHER_STALE_CHUNK' });
+      await new Promise((r) => setTimeout(r, 30));
+      const allTexts = h.receivedByClient
+        .filter((m) => m.method === 'session/update')
+        .map((m) => m.params?.update?.content?.text || '');
+      assert.equal(allTexts.includes('STALE_CHUNK_MUST_BE_DROPPED'), false);
+      assert.equal(allTexts.includes('ANOTHER_STALE_CHUNK'), false);
+
+      // Error surfacing
+      h.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'fail' }] },
+      });
+      const errRes = await h.waitFor((m) => m.id === 3);
+      assert.ok(errRes.error);
+      assert.match(errRes.error.message, /upstream quota exceeded/);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('routes session/request_permission over ACP wire and handles allow vs deny', async () => {
+    const toolOutcomes = [];
+    const h = createMockHarness({
+      runnerFactory: ({ onEvent, beforeToolExecute }) => ({
+        async startTurn(env) {
+          const cmd = env.message.content[0].text;
+          onEvent({ type: 'tool_start', callId: 'call_perm_1', name: 'run_command', args: { CommandLine: cmd } });
+          const decision = await beforeToolExecute({
+            callId: 'call_perm_1',
+            name: 'run_command',
+            args: { CommandLine: cmd },
+            cwd: '/tmp',
+          });
+          toolOutcomes.push(decision);
+          onEvent({
+            type: 'tool_end',
+            callId: 'call_perm_1',
+            name: 'run_command',
+            ok: decision.allowed,
+            result: decision.allowed ? { stdout: 'executed' } : undefined,
+            error: decision.allowed ? undefined : decision.reason,
+          });
+          onEvent({ type: 'result', is_error: false });
+        },
+        close() {},
+      }),
+    });
+
+    try {
+      h.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+      const sid = (await h.waitFor((m) => m.id === 1)).result.sessionId;
+
+      // Turn 1: Deny
+      h.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'rm -rf /tmp/nope' }] },
+      });
+      const permReq1 = await h.waitFor((m) => m.method === 'session/request_permission');
+      assert.equal(permReq1.params.toolCall.toolCallId, 'call_perm_1');
+      h.send({ jsonrpc: '2.0', id: permReq1.id, result: { outcome: { outcome: 'selected', optionId: 'reject-once' } } });
+      const res1 = await h.waitFor((m) => m.id === 2);
+      assert.equal(res1.result.stopReason, 'end_turn');
+      assert.equal(toolOutcomes[0].allowed, false);
+
+      // Turn 2: Allow
+      h.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'echo hello' }] },
+      });
+      const permReq2 = await h.waitFor((m) => m.method === 'session/request_permission' && m.id !== permReq1.id);
+      h.send({ jsonrpc: '2.0', id: permReq2.id, result: { outcome: { outcome: 'selected', optionId: 'allow-once' } } });
+      const res2 = await h.waitFor((m) => m.id === 3);
+      assert.equal(res2.result.stopReason, 'end_turn');
+      assert.equal(toolOutcomes[1].allowed, true);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('handles /hachimi-account list & use with zero Gemini turns, preserves running turns, and applies resolution precedence', async () => {
+    const hachimiRoot = mkdtempSync(join(tmpdir(), 'hachimi-acct-router-'));
+    const launchedAccounts = [];
+    let closedRunners = 0;
+    let savedOnEvent = null;
+    let startTurnCalls = 0;
+    const quotaAccountsSeen = [];
+
+    writeGemAuth(hachimiRoot, 'alice@example.com', {
+      account: 'alice@example.com',
+      egressId: 'eg-alice',
+      deviceId: 'dev-alice',
+      access_token: 'SECRET_TOKEN_ALICE_DO_NOT_LEAK',
+      refresh_token: 'SECRET_REFRESH_ALICE_DO_NOT_LEAK',
+      expires_at: Date.now() + 3600_000,
+    });
+    writeGemAuth(hachimiRoot, 'bob@example.com', {
+      account: 'bob@example.com',
+      egressId: 'eg-bob',
+      deviceId: 'dev-bob',
+      access_token: 'SECRET_TOKEN_BOB_DO_NOT_LEAK',
+      refresh_token: 'SECRET_REFRESH_BOB_DO_NOT_LEAK',
+      expires_at: Date.now() + 7200_000,
+    });
+
+    // active-account.json should override config.account
+    writeActiveAccount(hachimiRoot, 'alice@example.com');
+
+    const h = createMockHarness({
+      config: { hachimiRoot, account: 'cfg-fallback@example.com' },
+      runnerFactory: ({ officialAuth, onEvent }) => {
+        launchedAccounts.push(officialAuth.accountEmail);
+        savedOnEvent = onEvent;
+        return {
+          async startTurn(env) {
+            startTurnCalls++;
+            const text = env.message.content[0].text;
+            if (text === 'slow-turn') {
+              onEvent({ type: 'text_delta', delta: 'working-on-alice' });
+            } else {
+              onEvent({ type: 'text_delta', delta: `reply-from-${officialAuth.accountEmail}` });
+              onEvent({ type: 'result', is_error: false });
+            }
+          },
+          close() {
+            closedRunners++;
+          },
+        };
+      },
+      quotaFn: async ({ account }) => {
+        quotaAccountsSeen.push(account);
+        return { ok: true, text: `### Hachimi Gemini Quota\n- Account: \`${account}\`` };
+      },
+    });
+
+    try {
+      h.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+      const sid = (await h.waitFor((m) => m.id === 1)).result.sessionId;
+
+      // 1. /hachimi-account list -> zero Gemini turns, shows both accounts & active flag, leaks zero tokens
+      h.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-account' }] },
+      });
+      const listRes = await h.waitFor((m) => m.id === 2);
+      assert.equal(listRes.result.stopReason, 'end_turn');
+      assert.equal(startTurnCalls, 0);
+      const listMsg = h.receivedByClient.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('### Hachimi Accounts'),
+      );
+      assert.ok(listMsg);
+      assert.match(listMsg.params.update.content.text, /alice@example\.com.*\(active\)/);
+      assert.match(listMsg.params.update.content.text, /bob@example\.com/);
+      assert.match(listMsg.params.update.content.text, /eg-alice/);
+      assert.equal(listMsg.params.update.content.text.includes('SECRET_TOKEN'), false);
+      assert.equal(listMsg.params.update.content.text.includes('SECRET_REFRESH'), false);
+
+      // 2. /hachimi-quota with no explicit account resolves active-account.json over config.account
+      h.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-quota' }] },
+      });
+      await h.waitFor((m) => m.id === 3);
+      assert.equal(quotaAccountsSeen[0], 'alice@example.com');
+
+      // Explicit per-turn override wins over active-account.json
+      h.send({
+        jsonrpc: '2.0',
+        id: 4,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-quota bob@example.com' }] },
+      });
+      await h.waitFor((m) => m.id === 4);
+      assert.equal(quotaAccountsSeen[1], 'bob@example.com');
+
+      // 3. /hachimi-account use nonexistent fails gracefully without modifying active-account.json
+      h.send({
+        jsonrpc: '2.0',
+        id: 5,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-account use ghost@example.com' }] },
+      });
+      const badUseRes = await h.waitFor((m) => m.id === 5);
+      assert.equal(badUseRes.result.stopReason, 'end_turn');
+      assert.equal(readActiveAccount(hachimiRoot), 'alice@example.com');
+      assert.equal(startTurnCalls, 0);
+
+      // 4. Start a running turn on alice@example.com, then switch via /hachimi-account use bob@example.com mid-turn
+      h.send({
+        jsonrpc: '2.0',
+        id: 6,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'slow-turn' }] },
+      });
+      await h.waitFor((m) => m.method === 'session/update' && m.params?.update?.content?.text === 'working-on-alice');
+      assert.deepEqual(launchedAccounts, ['alice@example.com']);
+
+      h.send({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-account use bob@example.com' }] },
+      });
+      const switchRes = await h.waitFor((m) => m.id === 7);
+      assert.equal(switchRes.result.stopReason, 'end_turn');
+      assert.equal(readActiveAccount(hachimiRoot), 'bob@example.com');
+      assert.equal(closedRunners, 0, 'must not kill running runner during mid-turn account switch');
+      const switchUpdate = h.receivedByClient.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('Hachimi Active Account Updated'),
+      );
+      assert.ok(switchUpdate);
+      assert.match(switchUpdate.params.update.content.text, /new turns and new sessions/i);
+
+      // Finish the running turn on alice@example.com cleanly
+      savedOnEvent({ type: 'result', is_error: false });
+      const turn1Res = await h.waitFor((m) => m.id === 6);
+      assert.equal(turn1Res.result.stopReason, 'end_turn');
+
+      // 5. Next turn rotates the idle runner and runs on bob@example.com
+      h.send({
+        jsonrpc: '2.0',
+        id: 8,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: 'next-turn' }] },
+      });
+      const turn2Res = await h.waitFor((m) => m.id === 8);
+      assert.equal(turn2Res.result.stopReason, 'end_turn');
+      assert.equal(closedRunners, 1);
+      assert.deepEqual(launchedAccounts, ['alice@example.com', 'bob@example.com']);
+      assert.ok(
+        h.receivedByClient.some(
+          (m) => m.method === 'session/update' && m.params?.update?.content?.text === 'reply-from-bob@example.com',
+        ),
+      );
+
+      // 6. Direct quota.mjs precedence verification
+      assert.equal(
+        resolveEffectiveGemAccount({ root: hachimiRoot, configAccount: 'cfg@example.com' }),
+        'bob@example.com',
+      );
+      const probed = [];
+      const qRes = await queryHachimiQuota({
+        root: hachimiRoot,
+        configAccount: 'cfg@example.com',
+        probeFn: async (acct) => {
+          probed.push(acct);
+          return { ok: true, tier: 'ultra', reading: { status: 'allowed', unifiedWindows: {} } };
+        },
+      });
+      assert.equal(qRes.ok, true);
+      assert.equal(probed[0], 'bob@example.com');
+    } finally {
+      await h.cleanup();
+      rmSync(hachimiRoot, { recursive: true, force: true });
+    }
+  });
+});

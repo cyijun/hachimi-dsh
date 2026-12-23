@@ -1,0 +1,11 @@
+{
+  "client_id": "<client-id>.apps.googleusercontent.com",
+  "client_secret": "<client-secret>",
+  "auth_uri": "https://accounts.google.com/o/oauth2/auth",
+  "token_uri": "https://www.googleapis.com/oauth2/v4/token",
+  "scopes": [
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/userinfo.profile"
+  ]
+}

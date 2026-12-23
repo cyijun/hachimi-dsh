@@ -1,0 +1,392 @@
+#!/usr/bin/env node
+// Standalone headless `gem` CLI built directly from Janus (Gemini Mac App) native protocol.
+// Zero browser at runtime, zero Gemini.app GUI, multi-account + per-account locked exit isolation.
+import { readFileSync, realpathSync } from 'node:fs';
+import { basename } from 'node:path';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { resolveHachimiRoot } from '../config.ts';
+import {
+  listGemAccounts,
+  loginViaOrangeFinger,
+  loginViaPkce,
+  readGemAuth,
+  removeGemAccount,
+  resolveGemAccount,
+  writeActiveAccount,
+  type GemAccountSummary,
+} from './gem-auth.ts';
+import {
+  fetchGemQuota,
+  GEM_EFFORTS,
+  GEM_MODELS,
+  runGemTurn,
+  type FetchGemQuotaResult,
+} from './gem-client.ts';
+
+// Default runtime root resolves from HACHIMI_ROOT or ~/.hachimi via resolveHachimiRoot().
+
+export interface ParsedCliArgs {
+  pos: string[];
+  flags: Record<string, string | boolean>;
+}
+
+export interface ListedAccountWithQuota extends GemAccountSummary {
+  quota?: {
+    ok: boolean;
+    tierName?: string;
+    egressId?: string;
+    exitIp?: string;
+    fiveHour?: { utilization: number; resetsAt?: number; status?: string } | null;
+    sevenDay?: { utilization: number; resetsAt?: number; status?: string } | null;
+    error?: string;
+  };
+}
+
+export interface GemCliDeps {
+  stdout?: (text: string) => void;
+  stderr?: (text: string) => void;
+  loginPkce?: typeof loginViaPkce;
+  loginOrangeFinger?: typeof loginViaOrangeFinger;
+  fetchQuota?: typeof fetchGemQuota;
+  promptInput?: (prompt: string) => Promise<string>;
+  isTTY?: boolean;
+}
+
+const BOOLEAN_FLAGS = new Set([
+  'help',
+  'json',
+  'temp',
+  'no-browser',
+  'legacy-orangefinger',
+  'with-quota',
+  'yes',
+]);
+
+export function parseArgs(argv: string[]): ParsedCliArgs {
+  const pos: string[] = [];
+  const flags: Record<string, string | boolean> = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq !== -1) {
+        const k = a.slice(2, eq);
+        flags[k] = a.slice(eq + 1);
+        continue;
+      }
+      const k = a.slice(2);
+      if (BOOLEAN_FLAGS.has(k)) {
+        flags[k] = true;
+        continue;
+      }
+      const next = argv[i + 1];
+      if (next !== undefined && !next.startsWith('--')) {
+        flags[k] = next;
+        i++;
+      } else {
+        flags[k] = true;
+      }
+    } else {
+      pos.push(a);
+    }
+  }
+  return { pos, flags };
+}
+
+function defaultConfirmPrompt(promptText: string): Promise<string> {
+  return new Promise((resolvePrompt) => {
+    const rl = createInterface({ input: process.stdin, output: process.stderr });
+    rl.question(promptText, (answer) => {
+      rl.close();
+      resolvePrompt(answer);
+    });
+  });
+}
+
+export async function runGemCli(argv: string[], deps: GemCliDeps = {}): Promise<number> {
+  const stdout = deps.stdout || ((s: string) => { process.stdout.write(s); });
+  const stderr = deps.stderr || ((s: string) => { process.stderr.write(s); });
+  const doLoginPkce = deps.loginPkce || loginViaPkce;
+  const doLoginLegacy = deps.loginOrangeFinger || loginViaOrangeFinger;
+  const doFetchQuota = deps.fetchQuota || fetchGemQuota;
+  const doPrompt = deps.promptInput || defaultConfirmPrompt;
+  const isTTY = deps.isTTY !== undefined ? deps.isTTY : Boolean(process.stdin.isTTY);
+
+  const { pos, flags } = parseArgs(argv);
+  const root = resolveHachimiRoot(typeof flags.root === 'string' ? flags.root : null);
+  const cmd = pos[0] || 'help';
+
+  if (cmd === 'help' || flags.help) {
+    stdout(`gem — Headless Janus (Gemini) CLI with per-account auth & locked exit isolation
+
+Usage:
+  gem auth login --account <email> [--egress <id>] [--no-browser]
+                 [--legacy-orangefinger --profile <id>]
+  gem auth list [--with-quota]                         List authenticated accounts & active flag
+  gem auth status [--with-quota]                       Alias for auth list
+  gem auth use <email>                                 Set default active account
+  gem auth remove <email> [--yes]                      Remove stored account credentials
+  gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
+  gem models                                           List supported Janus models & efforts
+  gem run --prompt <text> [--account <email>] [--cwd <dir>] [--mode task|cloud-task|deep-research]
+          [--model neon|carbon|helium|auto] [--effort high|medium|low]
+          [--conv <cid>] [--parent-req <rid>] [--parent-resp <rcid>] [--temp] [--json]
+`);
+    return 0;
+  }
+
+  if (cmd === 'models') {
+    stdout(JSON.stringify({ models: GEM_MODELS, efforts: GEM_EFFORTS }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'auth') {
+    const sub = pos[1] || 'status';
+
+    if (sub === 'status' || sub === 'list') {
+      const accounts: ListedAccountWithQuota[] = listGemAccounts(root).map((a) => ({ ...a }));
+      if (flags['with-quota']) {
+        for (const a of accounts) {
+          try {
+            const q = await doFetchQuota({
+              root,
+              account: a.account,
+              egressId: a.egressId ?? null,
+              profileId: a.profileId ?? null,
+            });
+            a.quota = {
+              ok: true,
+              tierName: q.tierName,
+              egressId: q.egressId,
+              exitIp: q.exitIp,
+              fiveHour: q.reading?.windows?.five_hour ?? null,
+              sevenDay: q.reading?.windows?.seven_day ?? null,
+            };
+          } catch (err) {
+            a.quota = {
+              ok: false,
+              error: (err as Error | null)?.message || String(err),
+            };
+          }
+        }
+      }
+      stdout(JSON.stringify(accounts, null, 2) + '\n');
+      return 0;
+    }
+
+    if (sub === 'login') {
+      const account = typeof flags.account === 'string' ? flags.account.trim() : '';
+      const egressId = typeof flags.egress === 'string' ? flags.egress.trim() : null;
+      const legacy = Boolean(flags['legacy-orangefinger']);
+      const noBrowser = Boolean(flags['no-browser']);
+      if (!account) {
+        stderr('Missing --account <email>\n');
+        return 2;
+      }
+      if (legacy) {
+        const profileId = typeof flags.profile === 'string' ? flags.profile.trim() : '';
+        if (!profileId) {
+          stderr('Missing --profile <id> (required with --legacy-orangefinger)\n');
+          return 2;
+        }
+        const res = await doLoginLegacy({ root, account, profileId, egressId });
+        stdout(JSON.stringify(res, null, 2) + '\n');
+        return 0;
+      }
+      const res = await doLoginPkce({
+        root,
+        account,
+        egressId,
+        noBrowser,
+        onOutput: (line) => stderr(`${line}\n`),
+        ...(deps.promptInput ? { promptInput: deps.promptInput } : {}),
+      });
+      stdout(JSON.stringify(res, null, 2) + '\n');
+      return 0;
+    }
+
+    if (sub === 'use') {
+      const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      if (!target) {
+        stderr('Usage: gem auth use <email>\n');
+        return 2;
+      }
+      const auth = readGemAuth(root, target);
+      if (!auth?.account) {
+        stderr(`Account not found: ${target}\n`);
+        return 1;
+      }
+      writeActiveAccount(root, auth.account);
+      stdout(JSON.stringify({ ok: true, activeAccount: auth.account }, null, 2) + '\n');
+      return 0;
+    }
+
+    if (sub === 'remove') {
+      const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      if (!target) {
+        stderr('Usage: gem auth remove <email> [--yes]\n');
+        return 2;
+      }
+      const existing = readGemAuth(root, target);
+      if (!existing) {
+        stderr(`Account not found: ${target}\n`);
+        return 1;
+      }
+      if (!flags.yes) {
+        if (!isTTY && !deps.promptInput) {
+          stderr('Refusing to remove account without --yes in non-interactive mode\n');
+          return 2;
+        }
+        const answer = (await doPrompt(`Remove stored credentials for ${target}? [y/N]: `)).trim().toLowerCase();
+        if (answer !== 'y' && answer !== 'yes') {
+          stderr('Cancelled.\n');
+          return 1;
+        }
+      }
+      const res = removeGemAccount(root, target);
+      stdout(JSON.stringify({ ok: true, ...res }, null, 2) + '\n');
+      return 0;
+    }
+
+    stderr(`Unknown auth subcommand: ${sub}\n`);
+    return 2;
+  }
+
+  if (cmd === 'quota') {
+    const accounts = typeof flags.account === 'string'
+      ? [{
+          account: flags.account,
+          egressId: typeof flags.egress === 'string' ? flags.egress : null,
+          profileId: typeof flags.profile === 'string' ? flags.profile : null,
+        }]
+      : listGemAccounts(root);
+    if (!accounts.length) {
+      stderr('No authenticated gem accounts found.\n');
+      return 1;
+    }
+    const results: Array<FetchGemQuotaResult | { ok: false; account: string; error: string }> = [];
+    for (const a of accounts) {
+      try {
+        results.push(await doFetchQuota({ root, account: a.account, egressId: a.egressId, profileId: a.profileId }));
+      } catch (err) {
+        results.push({ ok: false, account: a.account, error: (err as Error | null)?.message || String(err) });
+      }
+    }
+    if (flags.json) {
+      stdout(JSON.stringify(results.length === 1 && flags.account ? results[0] : results, null, 2) + '\n');
+    } else {
+      for (const r of results) {
+        if (!r.ok) {
+          stdout(`${r.account}: ERROR ${r.error}\n`);
+          continue;
+        }
+        const h5 = r.reading?.windows?.five_hour;
+        const wk = r.reading?.windows?.seven_day;
+        const fmt = (w: { utilization: number } | undefined): string => (w ? `${Math.round(w.utilization * 100)}%` : '—');
+        stdout(`${r.account} [${r.tierName}] (${r.egressId} ${r.exitIp})  5h=${fmt(h5)}  weekly=${fmt(wk)}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === 'run') {
+    const account = resolveGemAccount(root, {
+      explicitAccount: typeof flags.account === 'string' ? flags.account : null,
+    }) || '';
+    if (!account) {
+      stderr('No authenticated gem account. Run `gem auth login --account <email>` first.\n');
+      return 2;
+    }
+    let prompt = typeof flags.prompt === 'string' ? flags.prompt : pos.slice(1).join(' ');
+    if (!prompt && !process.stdin.isTTY) {
+      prompt = readFileSync(0, 'utf8').trim();
+    }
+    if (!prompt) {
+      stderr('Missing --prompt\n');
+      return 2;
+    }
+    const asJson = !!flags.json;
+    const ac = new AbortController();
+    process.on('SIGINT', () => ac.abort());
+    process.on('SIGTERM', () => ac.abort());
+
+    let printed = '';
+    const res = await runGemTurn({
+      root,
+      account,
+      egressId: typeof flags.egress === 'string' ? flags.egress : null,
+      profileId: typeof flags.profile === 'string' ? flags.profile : null,
+      prompt,
+      cwd: typeof flags.cwd === 'string' ? flags.cwd : process.cwd(),
+      mode: typeof flags.mode === 'string' ? flags.mode : 'task',
+      model: typeof flags.model === 'string' ? flags.model : 'neon',
+      effort: typeof flags.effort === 'string' ? flags.effort : 'high',
+      conversationId: typeof flags.conv === 'string' ? flags.conv : '',
+      parentRequestId: typeof flags['parent-req'] === 'string' ? flags['parent-req'] : '',
+      parentResponseId: typeof flags['parent-resp'] === 'string' ? flags['parent-resp'] : '',
+      temporary: !!flags.temp,
+      signal: ac.signal,
+      onEvent(ev) {
+        if (asJson) {
+          stdout(JSON.stringify(ev) + '\n');
+        } else if (ev.type === 'tool_start') {
+          stderr(`[tool] ${ev.name} ${JSON.stringify(ev.args).slice(0, 160)}\n`);
+        } else if (ev.type === 'tool_end') {
+          stderr(`[tool] ${ev.name} -> ${ev.ok ? 'ok' : 'ERR: ' + ev.error}\n`);
+        } else if (ev.type === 'web_search_start') {
+          stderr(`[search] ${ev.query || 'Google Search'}\n`);
+        } else if (ev.type === 'status') {
+          stderr(`[status] ${ev.text}\n`);
+        } else if (ev.type === 'text_delta') {
+          stdout(ev.delta);
+          printed = ev.full;
+        } else if (ev.type === 'text_replace') {
+          if (!printed) {
+            stdout(ev.full);
+          } else if (ev.full.length > printed.length && ev.full.startsWith(printed)) {
+            stdout(ev.full.slice(printed.length));
+          }
+          printed = ev.full;
+        }
+      },
+    });
+    if (!asJson) {
+      if (res.text && res.text !== printed) {
+        if (res.text.startsWith(printed)) stdout(res.text.slice(printed.length));
+        else stdout('\n' + res.text);
+      }
+      stdout('\n');
+    }
+    return 0;
+  }
+
+  stderr(`Unknown command: ${cmd}. Run \`gem help\`.\n`);
+  return 2;
+}
+
+function isMainEntry(): boolean {
+  const arg1 = process.argv[1];
+  if (!arg1) return false;
+  try {
+    const selfPath = realpathSync(fileURLToPath(import.meta.url));
+    const entryPath = realpathSync(arg1);
+    if (entryPath === selfPath) return true;
+    const selfStem = selfPath.replace(/\.(ts|mjs)$/, '');
+    const entryStem = entryPath.replace(/\.(ts|mjs)$/, '');
+    if (entryStem === selfStem) return true;
+  } catch {
+    const b = basename(arg1);
+    if (b === 'gem-cli.ts' || b === 'gem-cli.mjs' || b === 'gem') return true;
+  }
+  return false;
+}
+
+if (isMainEntry()) {
+  runGemCli(process.argv.slice(2))
+    .then((code) => process.exit(code))
+    .catch((err: unknown) => {
+      console.error((err as Error | null)?.stack || (err as Error | null)?.message || String(err));
+      process.exit(1);
+    });
+}

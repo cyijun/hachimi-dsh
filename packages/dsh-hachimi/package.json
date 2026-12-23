@@ -1,0 +1,16 @@
+{
+  "name": "@hachimi-dsh/dsh-hachimi",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "./index.mjs",
+  "exports": {
+    ".": "./index.mjs",
+    "./catalog": "./catalog.mjs",
+    "./permissions": "./permissions.mjs",
+    "./session": "./session.mjs",
+    "./events": "./events.mjs",
+    "./quota": "./quota.mjs",
+    "./router": "./router.mjs"
+  }
+}

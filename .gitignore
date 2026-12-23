@@ -1,0 +1,21 @@
+# Dependencies
+node_modules/
+
+# OS & logs
+.DS_Store
+*.log
+logs/
+
+# Runtime private state, credentials & egress configs
+private/
+state/
+auth.json
+guard.json
+gem-oauth-client.json
+
+# Secrets, keys, env & local overrides
+.env*
+*.pem
+*.key
+*.bak*
+cordis.patch.yml.local
