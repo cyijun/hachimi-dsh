@@ -157,3 +157,12 @@ npm test
 
 - `.gitignore` 默认忽略 `node_modules/`、`private/`、`state/`、`logs/`、`auth.json`、`guard.json`、`gem-oauth-client.json`、`.env*`、`*.pem`、`*.key`、`*.bak*`、`*.log` 与 `cordis.patch.yml.local`。
 - 所有真实凭据与出口配置仅保存在仓库外部的 `~/.hachimi/private/`（`0700`/`0600`），仓库内 `config/*.example.json` 仅保留纯占位符，禁止提交任何真实邮箱、内网/出口 IP、API Key、OAuth Secret 或 Token。
+
+## Windows 原生兼容说明
+
+- 本项目核心协议栈与插件已支持原生 Windows（以及 WSL2）：
+  - `guard-config.ts`：在 `win32` 上跳过 POSIX `0600` 模式位检查（请通过 NTFS ACL 确保 `guard.json` 仅当前用户可读）。
+  - `gem-tools.ts` / `gem-runner.ts` / `gem-mcp.ts` / `guard-network.ts`：`win32` 下命令与 Stop hook 使用 `powershell.exe -NoProfile -NonInteractive -Command`，环境变量使用 `;` 分隔，进程树回收改用 `taskkill /PID <pid> /T /F`。
+  - `gem-client.ts`：仅在 `darwin` 上调用 `/usr/sbin/scutil`，其他平台直接使用 `os.hostname()`（协议层仍上报 `JanusMacOS` 指纹）。
+  - `dsh-deps.mjs`：`win32` 下改用 `where dsh` 并补充探测 `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\node_modules` 与 Node 安装目录。
+- 原生 Windows 部署时，请确保已安装 **Node 24**、**DSH `0.3.0-rc.4`** 与本地可用代理；`Gemini.app` 本身无需安装。

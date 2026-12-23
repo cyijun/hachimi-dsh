@@ -77,7 +77,7 @@ export function loadGuardConfig(root: string): GuardConfig | null {
 function readGuardDoc(root: string): GuardDoc | null {
   const file = guardConfigPath(root);
   if (!existsSync(file)) return null;
-  if ((statSync(file).mode & 0o077) !== 0) {
+  if (process.platform !== 'win32' && (statSync(file).mode & 0o077) !== 0) {
     throw Error('guard.json must be private (chmod 600): ' + file);
   }
   try {

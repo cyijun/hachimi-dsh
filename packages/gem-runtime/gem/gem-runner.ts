@@ -492,7 +492,14 @@ export function launchGem({
   let hookProc: ChildProcess | null = null;
   const killHook = (): void => {
     const p = hookProc;
-    if (p?.pid) {
+    if (!p?.pid) return;
+    if (process.platform === 'win32') {
+      try {
+        const killer = spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+        killer.on('error', () => { try { p.kill('SIGKILL'); } catch {} });
+        killer.unref?.();
+      } catch {}
+    } else {
       try { process.kill(-p.pid, 'SIGKILL'); } catch {}
     }
   };
@@ -520,17 +527,33 @@ export function launchGem({
         if (hookProc === p) hookProc = null;
         resolve(v);
       };
-      const hookPath = [join(home, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin', process.env.PATH || ''].filter(Boolean).join(':');
-      const p = spawn('/bin/bash', ['-c', hook.command], {
+      const isWin = process.platform === 'win32';
+      const sep = isWin ? ';' : ':';
+      const hookExtras = isWin
+        ? [join(home, '.local', 'bin')]
+        : [join(home, '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+      const hookPath = [...hookExtras, process.env.PATH || ''].filter(Boolean).join(sep);
+      const hookBin = isWin ? 'powershell.exe' : '/bin/bash';
+      const hookArgs = isWin ? ['-NoProfile', '-NonInteractive', '-Command', hook.command] : ['-c', hook.command];
+      const p = spawn(hookBin, hookArgs, {
         cwd: existsSync(cwd) ? cwd : home,
         env: { ...process.env, PATH: hookPath, ...ddlVars },
-        detached: true,
+        detached: !isWin,
+        ...(isWin ? { windowsHide: true } : {}),
         stdio: ['pipe', 'ignore', 'pipe'],
       });
       hookProc = p;
       const timer = setTimeout(() => {
         if (p.pid) {
-          try { process.kill(-p.pid, 'SIGKILL'); } catch {}
+          if (isWin) {
+            try {
+              const killer = spawn('taskkill', ['/PID', String(p.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+              killer.on('error', () => { try { p.kill('SIGKILL'); } catch {} });
+              killer.unref?.();
+            } catch {}
+          } else {
+            try { process.kill(-p.pid, 'SIGKILL'); } catch {}
+          }
         }
         end(null);
       }, Math.min(900, Math.max(5, Number(hook.timeout) || 60)) * 1000);

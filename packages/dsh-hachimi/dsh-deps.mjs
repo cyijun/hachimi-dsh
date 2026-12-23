@@ -17,10 +17,15 @@ export function resolveDshModulesDir() {
     candidates.push(process.env.DSH_MODULES_DIR);
   }
 
-  // Discover via active `dsh` binary symlink (e.g. ~/.local/bin/dsh -> .../lib/bin.js)
-  const dshBins = [join(homedir(), '.local', 'bin', 'dsh')];
+  // Discover via active `dsh` binary symlink / npm global install
+  const isWin = process.platform === 'win32';
+  const dshBins = [join(homedir(), '.local', 'bin', isWin ? 'dsh.cmd' : 'dsh')];
   try {
-    const found = execFileSync('/usr/bin/which', ['dsh'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+    const finder = isWin ? 'where' : '/usr/bin/which';
+    const found = execFileSync(finder, ['dsh'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      .split(/\r?\n/)
+      .map((s) => s.trim())
+      .find(Boolean);
     if (found) dshBins.unshift(found);
   } catch {}
 
@@ -41,9 +46,14 @@ export function resolveDshModulesDir() {
     } catch {}
   }
 
-  // Also check current Node's global prefix
-  const nodePrefix = dirname(dirname(process.execPath));
+  // Also check current Node's global prefix (POSIX lib/node_modules and Windows APPDATA\npm / nodeDir\node_modules)
+  const nodeDir = dirname(process.execPath);
+  const nodePrefix = dirname(nodeDir);
   candidates.push(join(nodePrefix, 'lib', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'));
+  candidates.push(join(nodeDir, 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'));
+  if (isWin && process.env.APPDATA) {
+    candidates.push(join(process.env.APPDATA, 'npm', 'node_modules', '@deepseek-ai', 'dsh', 'node_modules'));
+  }
 
   for (const dir of candidates) {
     if (dir && existsSync(join(dir, '@deepseek-ai', 'dsh-acp', 'lib', 'index.js'))) {

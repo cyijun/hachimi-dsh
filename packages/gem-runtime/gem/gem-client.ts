@@ -430,13 +430,15 @@ let cachedMacDeviceName: string | null = null;
 /** Match Gemini.app `Host.current().localizedName` (real macOS ComputerName, never a custom wrapper prefix). */
 export function getNativeMacDeviceName(): string {
   if (cachedMacDeviceName) return cachedMacDeviceName;
-  try {
-    const out = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { encoding: 'utf8', timeout: 2000 }).trim();
-    if (out) {
-      cachedMacDeviceName = out;
-      return cachedMacDeviceName;
-    }
-  } catch {}
+  if (process.platform === 'darwin') {
+    try {
+      const out = execFileSync('/usr/sbin/scutil', ['--get', 'ComputerName'], { encoding: 'utf8', timeout: 2000 }).trim();
+      if (out) {
+        cachedMacDeviceName = out;
+        return cachedMacDeviceName;
+      }
+    } catch {}
+  }
   cachedMacDeviceName = hostname().replace(/\.local$/, '') || 'MacBook Pro';
   return cachedMacDeviceName;
 }

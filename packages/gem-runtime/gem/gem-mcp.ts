@@ -230,7 +230,16 @@ function buildSanitizedBaseEnv(extra?: Record<string, string>): NodeJS.ProcessEn
 
 function killProcGroup(proc: ChildProcess | null | undefined, sig: NodeJS.Signals = 'SIGTERM'): void {
   if (!proc?.pid) return;
-  try { process.kill(-proc.pid, sig); return; } catch {}
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      killer.on('error', () => { try { proc.kill(sig); } catch {} });
+      killer.unref?.();
+      return;
+    } catch {}
+  } else {
+    try { process.kill(-proc.pid, sig); return; } catch {}
+  }
   try { proc.kill(sig); } catch {}
 }
 

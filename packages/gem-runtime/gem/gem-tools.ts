@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, statSync, writeFileSync } from 'node:fs';
 import { readdir as readdirAsync, stat as statAsync } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, extname, join, relative, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, join, relative, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { resolveGeminiAppDir } from '../config.ts';
 import { LocalMcpRegistry } from './gem-mcp.ts';
@@ -140,16 +140,27 @@ export const MEDIA_MIMES: Record<string, MediaMimeSpec> = {
 
 function killProcTree(proc: ChildProcess | null | undefined, sig: NodeJS.Signals = 'SIGTERM'): void {
   if (!proc?.pid) return;
-  try { process.kill(-proc.pid, sig); return; } catch {}
+  if (process.platform === 'win32') {
+    try {
+      const killer = spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+      killer.on('error', () => { try { proc.kill(sig); } catch {} });
+      killer.unref?.();
+      return;
+    } catch {}
+  } else {
+    try { process.kill(-proc.pid, sig); return; } catch {}
+  }
   try { proc.kill(sig); } catch {}
 }
 
 function buildToolEnv(cwd: string, extraEnv: Record<string, string> | null = null): NodeJS.ProcessEnv {
   const home = homedir();
   const nodeBin = dirname(process.execPath);
-  const extra = [nodeBin, join(home, '.local/bin'), '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
-  const cur = String(process.env.PATH || '').split(':').filter(Boolean);
-  const merged = [...new Set([...extra, ...cur])].join(':');
+  const extra = process.platform === 'win32'
+    ? [nodeBin, join(home, '.local', 'bin')]
+    : [nodeBin, join(home, '.local/bin'), '/opt/homebrew/bin', '/opt/homebrew/sbin', '/usr/local/bin', '/usr/bin', '/bin', '/usr/sbin', '/sbin'];
+  const cur = String(process.env.PATH || '').split(delimiter).filter(Boolean);
+  const merged = [...new Set([...extra, ...cur])].join(delimiter);
   return { ...process.env, ...(extraEnv || {}), PATH: merged, GEMINI_WORKSPACE_DIR: cwd };
 }
 
@@ -604,11 +615,15 @@ export class LocalToolRuntime {
     }
     const waitMs = Math.min(30000, Math.max(500, Number(a.WaitMsBeforeAsync) || 10000));
     const cmdId = randomUUID();
-    const proc = spawn('/bin/bash', ['-c', cmdLine], {
+    const isWin = process.platform === 'win32';
+    const shellBin = isWin ? 'powershell.exe' : '/bin/bash';
+    const shellArgs = isWin ? ['-NoProfile', '-NonInteractive', '-Command', cmdLine] : ['-c', cmdLine];
+    const proc = spawn(shellBin, shellArgs, {
       cwd,
       env: buildToolEnv(this.cwd, this.extraEnv),
       stdio: ['pipe', 'pipe', 'pipe'],
-      detached: true,
+      detached: !isWin,
+      ...(isWin ? { windowsHide: true } : {}),
     });
     const rec: BackgroundCommandRecord = { proc, stdout: '', stderr: '', done: false, procExited: false, exitCode: null, waiters: [] };
     this.commands.set(cmdId, rec);

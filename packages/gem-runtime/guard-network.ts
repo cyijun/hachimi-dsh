@@ -309,7 +309,7 @@ function killAttached(child: AttachedProcess | null | undefined): void {
   }
   const pid = child.pid
   let groupKilled = false
-  if (typeof pid === 'number' && pid > 0 && pid !== process.pid) {
+  if (process.platform !== 'win32' && typeof pid === 'number' && pid > 0 && pid !== process.pid) {
     try {
       process.kill(-pid, 'SIGKILL')
       groupKilled = true
