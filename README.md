@@ -54,9 +54,12 @@ hachimi-dsh/
 │   │   ├── config.ts
 │   │   ├── guard-manifest.ts / guard-egress-config.ts / guard-config.ts / guard-bridge.ts / guard-network.ts
 │   │   └── gem/                         # 12 对核心 .ts/.mjs 模块
-│   └── dsh-hachimi/                     # DSH 0.3.0-rc.4 ACP Cordis 插件
-│       ├── index.mjs / dsh-deps.mjs / catalog.mjs / permissions.mjs
-│       └── session.mjs / events.mjs / quota.mjs / router.mjs
+│   ├── dsh-hachimi/                     # DSH ACP Cordis 插件（兼容 npm/pnpm 全局 DSH 与 DeepSeek Harness 桌面版 app.asar）
+│   │   ├── index.mjs / dsh-deps.mjs / catalog.mjs / permissions.mjs
+│   │   └── session.mjs / events.mjs / quota.mjs / router.mjs
+│   └── orca-hachimi-quota/              # Orca 侧边栏面板 & 状态栏额度插件（local.hachimi-quota）
+│       ├── orca-plugin.json / tsconfig.json / README.md
+│       └── src/                         # worker.ts / panel.tsx / protocol.ts / tests / check
 └── tests/
     ├── unit/                            # permissions / session / events / router 单元测试
     ├── gem-runtime/                     # PKCE / active-account / CLI / gem-ts / extensions / regression 离线测试
@@ -185,6 +188,26 @@ $GEM_CLI pool disable
 
 ---
 
+## Orca 额度插件（`packages/orca-hachimi-quota`）
+
+单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看当前选中账号的 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，并支持面板内一键切换默认活跃账号（仅轮询当前选中账号，默认每 5 分钟刷新，状态栏 `tooltip: ""`）。
+
+`packages/orca-hachimi-quota/src/worker.ts` 优先通过 monorepo 相对路径定位同仓 `packages/gem-runtime/gem/gem-cli.ts`，找不到时依次回退到插件设置 `gemCliPath` 与 `~/Documents/workspace/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`，克隆单仓后在 macOS / Windows / Linux 均可开箱运行。
+
+```bash
+cd packages/orca-hachimi-quota
+
+# 校验清单、运行单测与面板检查
+orca plugin validate . --json
+orca plugin test . --json
+orca plugin check . --json
+
+# 本地安装到 Orca（按提示核对权限指纹后审批）
+orca plugin install "$(pwd)" --json
+```
+
+---
+
 ## 测试与仓库卫生
 
 ```bash
@@ -207,5 +230,5 @@ npm test
   - `guard-config.ts`：在 `win32` 上跳过 POSIX `0600` 模式位检查（请通过 NTFS ACL 确保 `guard.json` 仅当前用户可读）。
   - `gem-tools.ts` / `gem-runner.ts` / `gem-mcp.ts` / `guard-network.ts`：`win32` 下命令与 Stop hook 使用 `powershell.exe -NoProfile -NonInteractive -Command`，环境变量使用 `;` 分隔，进程树回收改用 `taskkill /PID <pid> /T /F`。
   - `gem-client.ts`：仅在 `darwin` 上调用 `/usr/sbin/scutil`，其他平台直接使用 `os.hostname()`（协议层仍上报 `JanusMacOS` 指纹）。
-  - `dsh-deps.mjs`：`win32` 下改用 `where dsh` 并补充探测 `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\node_modules` 与 Node 安装目录。
+  - `dsh-deps.mjs`：优先从当前入口 `process.argv[1]` 向上探测 `node_modules`（完整兼容 Windows/macOS **DeepSeek Harness 桌面版** `resources/app.asar/dsh/node_modules` 与带空格路径），并保留 `where dsh` / `%APPDATA%\npm\node_modules\@deepseek-ai\dsh\node_modules` 等全局 DSH 回退逻辑。
 - 原生 Windows 部署时，请确保已安装 **Node 24**、**DSH `0.3.0-rc.4`** 与本地可用代理；`Gemini.app` 本身无需安装。

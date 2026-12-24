@@ -1,5 +1,8 @@
-# Dependencies
+# Dependencies & plugin caches
 node_modules/
+packages/orca-hachimi-quota/node_modules/
+packages/orca-hachimi-quota/.orca/
+.orca/
 
 # OS & logs
 .DS_Store
