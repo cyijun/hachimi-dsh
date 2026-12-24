@@ -1794,31 +1794,105 @@ export const IMAGE_GEN_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:i
 /** Matches Google Janus internal Canvas / immersive entry chip placeholder URLs emitted inside text_response. */
 export const IMMERSIVE_CHIP_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/immersive_entry_chip\/[^\s)\]]+/gi;
 
-const ANY_MEDIA_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:image_generation_content|generated_image_content|immersive_entry_chip)\/[^\s)\]]+/i;
+/** Matches Google Janus internal rich-card (lmdx_content) placeholder URLs whose random token may rotate on every frame. */
+export const LMDX_CONTENT_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/lmdx_content\/[A-Za-z0-9_+=-]+/gi;
 
-/** Strip standalone Google action_card_content placeholder URL lines from mixed Markdown text. */
-export function stripActionCardPlaceholderLines(text: string): string {
-  if (!text || !text.includes('googleusercontent.com/action_card_content/')) return text;
-  return text
-    .replace(/^[ \t]*https?:\/\/googleusercontent\.com\/action_card_content\/\d+[ \t]*$/gim, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+const LMDX_PLACEHOLDER_BODY =
+  '(?:!?\\[[^\\]]*\\]\\(\\s*https?:\\/\\/googleusercontent\\.com\\/lmdx_content\\/[A-Za-z0-9_+=-]+\\s*\\)|`https?:\\/\\/googleusercontent\\.com\\/lmdx_content\\/[A-Za-z0-9_+=-]+`|https?:\\/\\/googleusercontent\\.com\\/lmdx_content\\/[A-Za-z0-9_+=-]+)';
+const LMDX_STANDALONE_LINE_RE = new RegExp(`^[ \\t]*${LMDX_PLACEHOLDER_BODY}[ \\t]*$`, 'gim');
+const LMDX_INLINE_RE = new RegExp(`([ \\t]*)${LMDX_PLACEHOLDER_BODY}([ \\t]*)`, 'gi');
+
+const ANY_MEDIA_PLACEHOLDER_RE = /https?:\/\/googleusercontent\.com\/(?:image_generation_content|generated_image_content|immersive_entry_chip|lmdx_content)\/[^\s)\]]+/i;
+const TRAILING_PENDING_PLACEHOLDER_RE = /(?:!?\[[^\]]*\]\(\s*|`)?https?:\/\/googleu(?:s(?:e(?:r(?:c(?:o(?:n(?:t(?:e(?:n(?:t(?:\.(?:c(?:o(?:m(?:\/[^\s]*)?)?)?)?)?)?)?)?)?)?)?)?)?)?)?$/i;
+
+/** Strip Google internal action_card_content and lmdx_content rich-card placeholder URLs from mixed Markdown text. */
+export function stripActionCardPlaceholderLines(text: string, { trim = true }: { trim?: boolean } = {}): string {
+  if (!text) return text;
+  const hasActionCard = text.includes('googleusercontent.com/action_card_content/');
+  const hasLmdx = /googleusercontent\.com\/lmdx_content\//i.test(text);
+  if (!hasActionCard && !hasLmdx) return text;
+  let out = text;
+  if (hasActionCard) {
+    out = out.replace(/^[ \t]*https?:\/\/googleusercontent\.com\/action_card_content\/\d+[ \t]*$/gim, '');
+  }
+  if (hasLmdx) {
+    out = out
+      .replace(LMDX_STANDALONE_LINE_RE, '')
+      .replace(LMDX_INLINE_RE, (_m, pre: string, post: string) => (pre && post ? ' ' : ''));
+  }
+  out = out.replace(/\n{3,}/g, '\n\n');
+  if (trim) return out.trim();
+  // During streaming, remove leading blank lines created by stripping an opening placeholder while preserving
+  // trailing newlines so subsequent frames remain a clean prefix.
+  return out.replace(/^\n+/, '');
 }
 
 /**
- * During live streaming, hold back Google internal image_generation_content / immersive_entry_chip placeholder URLs
- * (and trailing text after the first placeholder) so raw placeholder links never flicker in Hachimi before images download
- * or Canvas artifacts finish materializing.
+ * During live streaming, strip rotating lmdx_content / action_card_content placeholders and hold back
+ * Google internal image_generation_content / immersive_entry_chip placeholder URLs (plus any incomplete trailing
+ * `http(s)://googleusercontent.com/...` URL prefix) so raw placeholder links never flicker or trigger `text_replace`.
  */
 export function trimTextBeforePendingPlaceholder(text: string): string {
-  const clean = stripActionCardPlaceholderLines(text);
+  if (!text) return '';
+  // First hold back any incomplete trailing `http(s)://googleusercontent.com/...` URL (including open markdown/backtick
+  // wrappers like `![card](http://googleusercontent.com/lmdx_con`) BEFORE stripping complete placeholders, so a partial
+  // markdown wrapper is never left dangling as `![card](`.
+  const withoutTrailingPending = text.replace(TRAILING_PENDING_PLACEHOLDER_RE, '');
+  const clean = stripActionCardPlaceholderLines(withoutTrailingPending, { trim: false });
   if (!clean) return '';
   const m = ANY_MEDIA_PLACEHOLDER_RE.exec(clean);
   if (!m) {
-    // Also hold back an incomplete trailing `http://googleusercontent.com/...` URL mid-stream
-    return clean.replace(/https?:\/\/googleusercontent\.com\/(?:image_generation_content|generated_image_content|immersive_entry_chip)?[^\s]*$/i, '').replace(/[ \t]+$/g, '');
+    return clean.replace(TRAILING_PENDING_PLACEHOLDER_RE, '').replace(/[ \t]+$/g, '');
   }
   return clean.slice(0, m.index).replace(/[ \t]+$/g, '');
+}
+
+/**
+ * Compute the minimal streaming event needed to transition from `prevText` to `nextText`:
+ * - Suppresses whitespace-only differences (e.g. `.trim()` dropping trailing `\n\n` at `turn_done`).
+ * - Emits a pure `delta` when `nextText` extends `prevText` or `prevText.trimEnd()` with real new trailing content.
+ * - Falls back to `replace` only for genuine non-prefix rewrites.
+ */
+export function diffStreamTextTransition(
+  prevText: string,
+  nextText: string,
+): { action: 'noop' } | { action: 'delta'; delta: string; full: string } | { action: 'replace'; full: string } {
+  if (!nextText || nextText === prevText) return { action: 'noop' };
+  if (!prevText) return { action: 'delta', delta: nextText, full: nextText };
+
+  if (nextText.trimEnd() === prevText.trimEnd() || nextText.trim() === prevText.trim()) {
+    return { action: 'noop' };
+  }
+
+  if (nextText.startsWith(prevText)) {
+    const delta = nextText.slice(prevText.length);
+    return delta ? { action: 'delta', delta, full: nextText } : { action: 'noop' };
+  }
+
+  const prevTrimEnd = prevText.trimEnd();
+  if (prevTrimEnd && nextText.startsWith(prevTrimEnd)) {
+    const prevTrailingWs = prevText.slice(prevTrimEnd.length);
+    const nextAfterBase = nextText.slice(prevTrimEnd.length);
+    if (!nextAfterBase.trim()) {
+      return { action: 'noop' };
+    }
+    let delta = nextAfterBase;
+    if (prevTrailingWs) {
+      let overlap = 0;
+      const maxOverlap = Math.min(prevTrailingWs.length, nextAfterBase.length);
+      while (overlap < maxOverlap && prevTrailingWs[overlap] === nextAfterBase[overlap]) {
+        overlap++;
+      }
+      if (overlap > 0) {
+        delta = nextAfterBase.slice(overlap);
+      } else if (prevTrailingWs.endsWith('\n') && nextAfterBase.startsWith('\n')) {
+        delta = nextAfterBase.replace(/^\n+/, '');
+      }
+    }
+    return delta ? { action: 'delta', delta, full: nextText } : { action: 'noop' };
+  }
+
+  return { action: 'replace', full: nextText };
 }
 
 /** Detect image extension and MIME strictly from binary magic bytes (never trust headers blindly). */
@@ -1965,8 +2039,12 @@ export function composeResponseWithMediaAndArtifacts(
     }
     IMMERSIVE_CHIP_PLACEHOLDER_RE.lastIndex = 0;
   }
-  // Strip any leftover unresolved immersive_entry_chip placeholders
-  text = text.replace(IMMERSIVE_CHIP_PLACEHOLDER_RE, '').replace(/\n{3,}/g, '\n\n').trim();
+  // Strip any leftover unresolved immersive_entry_chip or lmdx_content placeholders
+  text = text
+    .replace(IMMERSIVE_CHIP_PLACEHOLDER_RE, '')
+    .replace(LMDX_CONTENT_PLACEHOLDER_RE, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
   if (appendedArtifacts.length) {
     text = text ? `${text}\n\n${appendedArtifacts.join('\n\n')}` : appendedArtifacts.join('\n\n');
   }
@@ -3541,14 +3619,14 @@ export async function runGemTurn({
           } else {
             lastActionCardUrl = '';
             const cleanSnap = trimTextBeforePendingPlaceholder(snap.text);
-            const prev = lastText;
-            if (!lastToolConsents.length && cleanSnap && cleanSnap !== prev) {
-              lastText = cleanSnap;
-              if (cleanSnap.startsWith(prev)) {
-                const delta = cleanSnap.slice(prev.length);
-                if (delta) onEvent?.({ type: 'text_delta', delta, full: cleanSnap });
-              } else {
-                onEvent?.({ type: 'text_replace', full: cleanSnap });
+            if (!lastToolConsents.length && cleanSnap) {
+              const transition = diffStreamTextTransition(lastText, cleanSnap);
+              if (transition.action === 'delta') {
+                lastText = transition.full;
+                onEvent?.({ type: 'text_delta', delta: transition.delta, full: transition.full });
+              } else if (transition.action === 'replace') {
+                lastText = transition.full;
+                onEvent?.({ type: 'text_replace', full: transition.full });
               }
             }
           }
@@ -3887,17 +3965,15 @@ export async function runGemTurn({
                     } else {
                       lastActionCardUrl = '';
                       const streamSafe = trimTextBeforePendingPlaceholder(mr.text);
-                      if (!streamSafe) {
-                        // Whole text so far is a pending media/canvas placeholder — hold off live stream until materialized.
-                      } else if (streamSafe === lastText) {
-                        // Prefix unchanged while waiting on placeholder tail.
-                      } else if (streamSafe.startsWith(lastText)) {
-                        const delta = streamSafe.slice(lastText.length);
-                        lastText = streamSafe;
-                        if (delta) onEvent?.({ type: 'text_delta', delta, full: streamSafe });
-                      } else {
-                        lastText = streamSafe;
-                        onEvent?.({ type: 'text_replace', full: streamSafe });
+                      if (streamSafe) {
+                        const transition = diffStreamTextTransition(lastText, streamSafe);
+                        if (transition.action === 'delta') {
+                          lastText = transition.full;
+                          onEvent?.({ type: 'text_delta', delta: transition.delta, full: transition.full });
+                        } else if (transition.action === 'replace') {
+                          lastText = transition.full;
+                          onEvent?.({ type: 'text_replace', full: transition.full });
+                        }
                       }
                     }
                   }
@@ -4164,14 +4240,14 @@ export async function runGemTurn({
           ? ''
           : composeResponseWithMediaAndArtifacts(effectiveRawText, downloadedImages, lastImmersiveArtifacts);
 
-        if (!cardOnlyFinal && !lastToolConsents.length && cleanedFinalText && cleanedFinalText !== lastText) {
-          if (cleanedFinalText.startsWith(lastText)) {
-            const delta = cleanedFinalText.slice(lastText.length);
-            lastText = cleanedFinalText;
-            if (delta) onEvent?.({ type: 'text_delta', delta, full: cleanedFinalText });
-          } else {
-            lastText = cleanedFinalText;
-            onEvent?.({ type: 'text_replace', full: cleanedFinalText });
+        if (!cardOnlyFinal && !lastToolConsents.length && cleanedFinalText) {
+          const transition = diffStreamTextTransition(lastText, cleanedFinalText);
+          if (transition.action === 'delta') {
+            lastText = transition.full;
+            onEvent?.({ type: 'text_delta', delta: transition.delta, full: transition.full });
+          } else if (transition.action === 'replace') {
+            lastText = transition.full;
+            onEvent?.({ type: 'text_replace', full: transition.full });
           }
         }
 

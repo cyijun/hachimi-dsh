@@ -141,6 +141,74 @@ const MEDIA_EXT_RE = new RegExp(
   'gim',
 );
 
+/**
+ * Compute ONLY the safe newly-appended tail delta when transitioning from already-emitted text `prev`
+ * to a full snapshot `next`, so append-only ACP/Orca consumers never re-emit already-streamed prefixes.
+ * Returns `''` when `next` adds no real tail (including whitespace-only `.trim()` differences).
+ */
+export function computeAppendOnlyTailDelta(prev: string, next: string): string {
+  if (!next || next === prev) return '';
+  if (!prev) return next;
+
+  if (next.trimEnd() === prev.trimEnd() || next.trim() === prev.trim()) {
+    return '';
+  }
+
+  if (next.startsWith(prev)) {
+    return next.slice(prev.length);
+  }
+
+  const prevTrimEnd = prev.trimEnd();
+  const prevTrailingWs = prev.slice(prevTrimEnd.length);
+  const stripOverlappingLeadingWs = (tail: string): string => {
+    if (!tail || !tail.trim()) return '';
+    if (!prevTrailingWs) return tail;
+    let overlap = 0;
+    const maxOverlap = Math.min(prevTrailingWs.length, tail.length);
+    while (overlap < maxOverlap && prevTrailingWs[overlap] === tail[overlap]) {
+      overlap++;
+    }
+    if (overlap > 0) return tail.slice(overlap);
+    if (prevTrailingWs.endsWith('\n') && tail.startsWith('\n')) {
+      return tail.replace(/^\n+/, '');
+    }
+    return tail;
+  };
+
+  if (prevTrimEnd && next.startsWith(prevTrimEnd)) {
+    return stripOverlappingLeadingWs(next.slice(prevTrimEnd.length));
+  }
+
+  if (!prevTrimEnd) return '';
+  const candidateLens = [256, 128, 64, 32, 16, 12, 8, 6, 4];
+  const tried = new Set<number>();
+  const lengthsToTry: number[] = [];
+  if (prevTrimEnd.length >= 4 && prevTrimEnd.length < 256) {
+    lengthsToTry.push(prevTrimEnd.length);
+    tried.add(prevTrimEnd.length);
+  }
+  for (const len of candidateLens) {
+    if (len <= prevTrimEnd.length && !tried.has(len)) {
+      lengthsToTry.push(len);
+      tried.add(len);
+    }
+  }
+
+  for (const len of lengthsToTry) {
+    const anchor = prevTrimEnd.slice(-len);
+    if (len < 8 && anchor.trim().length < 3) continue;
+    const searchFrom = len >= 16 ? 0 : Math.max(0, prevTrimEnd.length - len - 512);
+    const idx = len >= 16 ? next.lastIndexOf(anchor) : next.indexOf(anchor, searchFrom);
+    if (idx < 0) continue;
+    if (len < 16 && next.indexOf(anchor, idx + 1) !== -1) continue;
+    const afterAnchor = next.slice(idx + anchor.length);
+    if (!afterAnchor) return '';
+    return stripOverlappingLeadingWs(afterAnchor);
+  }
+
+  return '';
+}
+
 function extractUserText(value: UserMessageEnvelope | null | undefined): string {
   const content = value?.message?.content;
   if (typeof content === 'string') return content;
@@ -1117,28 +1185,38 @@ export function launchGem({
               lastEmittedText = streamedText;
               emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: ev.delta } } });
             } else if (ev.type === 'text_replace' && ev.full) {
-              if (curMsgId && textIdx >= 0 && ev.full.startsWith(streamedText)) {
-                const diff = ev.full.slice(streamedText.length);
+              const prevEmitted = lastEmittedText || streamedText;
+              if (!prevEmitted) {
+                ensureMsgStart();
+                closeThinkingIfOpen();
+                if (textIdx < 0) {
+                  textIdx = nextBlockIdx++;
+                  emit({ type: 'stream_event', event: { type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } } });
+                }
+                sawTextInCurMsg = true;
+                curMsgText += ev.full;
+                turnOutputTokens += estimateTokens(ev.full);
+                streamedText = ev.full;
+                lastEmittedText = ev.full;
+                emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: ev.full } } });
+              } else {
+                // Append-only hardening: never closeMessage() + ensureMsgStart() on a non-prefix text_replace,
+                // otherwise ACP/Orca renders a duplicate assistant bubble for every frame.
+                const diff = computeAppendOnlyTailDelta(prevEmitted, ev.full);
                 if (diff) {
+                  ensureMsgStart();
+                  closeThinkingIfOpen();
+                  if (textIdx < 0) {
+                    textIdx = nextBlockIdx++;
+                    emit({ type: 'stream_event', event: { type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } } });
+                  }
+                  sawTextInCurMsg = true;
                   curMsgText += diff;
                   turnOutputTokens += estimateTokens(diff);
                   emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: diff } } });
                 }
-                sawTextInCurMsg = true;
                 streamedText = ev.full;
                 lastEmittedText = ev.full;
-              } else {
-                // Non-prefix rewrite or post-tool final text: start a clean message so UI displays the replacement verbatim
-                closeMessage();
-                ensureMsgStart();
-                textIdx = nextBlockIdx++;
-                emit({ type: 'stream_event', event: { type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } } });
-                emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: ev.full } } });
-                sawTextInCurMsg = true;
-                curMsgText = ev.full;
-                streamedText = ev.full;
-                lastEmittedText = ev.full;
-                turnOutputTokens = Math.max(turnOutputTokens, estimateTokens(ev.full));
               }
             }
           },
@@ -1253,12 +1331,23 @@ export function launchGem({
           } else if (actionCardUrl && !finalText) {
             finalText = '（提示：Google 服务端对该操作连续返回了交互式确认卡片，自动续写已达上限；可改用本机命令直接执行对应操作。）';
           }
-          // If GetConversationTurn returned an unstreamed suffix for the currently open text block, stream it live before closing
-          if (finalText && curMsgId && textIdx >= 0 && finalText.startsWith(streamedText) && finalText.length > streamedText.length) {
-            const tail = finalText.slice(streamedText.length);
-            curMsgText += tail;
-            turnOutputTokens += estimateTokens(tail);
-            emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: tail } } });
+          // If finalText appends a real unstreamed suffix (e.g. media/artifact links or consent hint) after streamed text,
+          // append ONLY the new tail in-place before closing; never emit a new messageId re-sending already-streamed text.
+          const prevEmittedFinal = lastEmittedText || streamedText;
+          if (finalText && prevEmittedFinal) {
+            const tail = computeAppendOnlyTailDelta(prevEmittedFinal, finalText);
+            if (tail) {
+              ensureMsgStart();
+              closeThinkingIfOpen();
+              if (textIdx < 0) {
+                textIdx = nextBlockIdx++;
+                emit({ type: 'stream_event', event: { type: 'content_block_start', index: textIdx, content_block: { type: 'text', text: '' } } });
+              }
+              sawTextInCurMsg = true;
+              curMsgText += tail;
+              turnOutputTokens += estimateTokens(tail);
+              emit({ type: 'stream_event', event: { type: 'content_block_delta', index: textIdx, delta: { type: 'text_delta', text: tail } } });
+            }
             streamedText = finalText;
             lastEmittedText = finalText;
           }
@@ -1271,9 +1360,10 @@ export function launchGem({
             setGemSession(root, sid, { ...conv, usedCtx: usedCtx + finalOutEst, mode: activeMode, account });
           }
 
-          if (finalText && finalText !== lastEmittedText) {
-            // Only emit text (never re-emit already-streamed thinking under a newId, preventing duplicate thinking cards)
+          if (finalText && !lastEmittedText) {
+            // Only emit fallback text when zero text was streamed during the turn
             emit({ type: 'assistant', message: messageOf(newId(), [{ type: 'text', text: finalText }]) });
+            lastEmittedText = finalText;
           }
           pushUsage();
         }
