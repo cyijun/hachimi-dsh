@@ -1,9 +1,20 @@
 import { randomUUID } from 'node:crypto';
 import {
+  acquirePoolLease,
+  evaluatePoolStatus,
   GEM_DEFAULT_EFFORT,
   GEM_DEFAULT_MODEL,
+  isJanusConcurrencyLimitError,
   launchGem,
+  listGemAccounts,
+  POOL_DEFAULT_COOLDOWN_MS,
+  POOL_DEFAULT_LEASE_HEARTBEAT_MS,
+  POOL_DEFAULT_LEASE_TTL_MS,
+  readPoolConfig,
+  recordPoolAccountUsed,
   resolveHachimiRoot,
+  selectPoolAccount,
+  setAccountCooldown,
 } from '../gem-runtime/index.ts';
 import { HACHIMI_PROVIDER } from './catalog.mjs';
 import {
@@ -100,6 +111,9 @@ export function createHachimiAcpRouter({
   logger = console,
   cancelDrainMs = DEFAULT_CANCEL_DRAIN_MS,
   permissionTimeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
+  leaseHeartbeatMs = config.leaseHeartbeatMs ?? POOL_DEFAULT_LEASE_HEARTBEAT_MS,
+  leaseTtlMs = config.leaseTtlMs ?? POOL_DEFAULT_LEASE_TTL_MS,
+  poolCooldownMs = config.poolCooldownMs ?? POOL_DEFAULT_COOLDOWN_MS,
 } = {}) {
   if (!wire?.readable || !wire?.writable) {
     throw new Error('createHachimiAcpRouter requires a bidirectional ACP stream { readable, writable }');
@@ -248,24 +262,58 @@ export function createHachimiAcpRouter({
     });
   }
 
-  function ensureRunner(s) {
+  function releaseTurnLease(turn) {
+    if (!turn?.lease) return;
+    const lease = turn.lease;
+    turn.lease = null;
+    try {
+      lease.release();
+    } catch {}
+  }
+
+  function finishAttempt(turn, outcome) {
+    if (!turn || turn.settled) return;
+    if (typeof turn.resolveAttempt === 'function') {
+      const fn = turn.resolveAttempt;
+      turn.resolveAttempt = null;
+      fn(outcome);
+    } else if (outcome.kind === 'result') {
+      settleTurnResult(turn.session, turn, outcome.result);
+    } else {
+      settleTurnError(turn.session, turn, outcome.detail);
+    }
+  }
+
+  function closeIdleRunner(s) {
+    const oldRunner = s.runner;
+    s.runner = null;
+    s.runnerAccount = null;
+    if (oldRunner) {
+      try {
+        if (typeof oldRunner.close === 'function') oldRunner.close();
+        else if (typeof oldRunner.killNow === 'function') oldRunner.killNow();
+      } catch {}
+    }
+  }
+
+  function ensureRunner(s, overrides = {}) {
     const root = resolveHachimiRoot(config.hachimiRoot);
-    const effectiveAccount = resolveSessionAccount(s) || '';
-    const effectiveEgressId = s.egressId ?? config.egressId ?? process.env.HACHIMI_EGRESS_ID ?? null;
+    const effectiveAccount =
+      overrides.account !== undefined
+        ? String(overrides.account || '')
+        : resolveSessionAccount(s) || '';
+    const effectiveEgressId =
+      overrides.egressId !== undefined
+        ? overrides.egressId
+        : (s.egressId ?? config.egressId ?? process.env.HACHIMI_EGRESS_ID ?? null);
 
     if (s.runner) {
       if (effectiveAccount && s.runnerAccount && s.runnerAccount !== effectiveAccount) {
-        const oldRunner = s.runner;
-        s.runner = null;
-        s.runnerAccount = null;
+        closeIdleRunner(s);
         s.gemConvId = null;
         s.lastReqId = null;
         s.lastRespId = null;
         persistSession(s);
-        try {
-          if (typeof oldRunner.close === 'function') oldRunner.close();
-          else if (typeof oldRunner.killNow === 'function') oldRunner.killNow();
-        } catch {}
       } else {
         return s.runner;
       }
@@ -280,6 +328,7 @@ export function createHachimiAcpRouter({
       });
     }
 
+    let runnerRef = null;
     const runner = runnerFactory({
       root,
       sessionId: s.acpSessionId,
@@ -304,31 +353,35 @@ export function createHachimiAcpRouter({
         gemEffort: s.effort,
       },
       onEvent(ev) {
+        if (runnerRef && s.runner !== runnerRef) return;
         handleRunnerEvent(s, ev);
       },
       onError(err) {
+        if (runnerRef && s.runner !== runnerRef) return;
         const turn = s.activeTurn;
         if (turn && !turn.settled) {
           const msg = err instanceof Error ? err.message : String(err);
-          settleTurnError(s, turn, msg);
+          finishAttempt(turn, { kind: 'error', detail: msg });
         }
       },
       onExit(info) {
-        if (s.runner === runner) {
+        if (runnerRef && s.runner !== runnerRef) return;
+        if (s.runner === runnerRef) {
           s.runner = null;
           s.runnerAccount = null;
         }
         const turn = s.activeTurn;
         if (turn && !turn.settled) {
           if (turn.cancelled) {
-            settleTurnResult(s, turn, { stopReason: 'cancelled' });
+            finishAttempt(turn, { kind: 'result', result: { stopReason: 'cancelled' } });
           } else {
             const detail = info?.stderr || `Gem runner exited unexpectedly (code=${info?.code ?? 'null'})`;
-            settleTurnError(s, turn, detail);
+            finishAttempt(turn, { kind: 'error', detail });
           }
         }
       },
     });
+    runnerRef = runner;
     s.runner = runner;
     s.runnerAccount = effectiveAccount || null;
     return runner;
@@ -365,11 +418,11 @@ export function createHachimiAcpRouter({
           Array.isArray(ev.errors) && ev.errors.length
             ? ev.errors.join('; ')
             : 'Gemini turn failed';
-        settleTurnError(s, turn, detail);
+        finishAttempt(turn, { kind: 'error', detail });
       } else if (ev.subtype === 'error_during_execution' && turn.cancelled) {
-        settleTurnResult(s, turn, { stopReason: 'cancelled' });
+        finishAttempt(turn, { kind: 'result', result: { stopReason: 'cancelled' } });
       } else {
-        settleTurnResult(s, turn, { stopReason: 'end_turn' });
+        finishAttempt(turn, { kind: 'result', result: { stopReason: 'end_turn' } });
       }
       return;
     }
@@ -391,6 +444,12 @@ export function createHachimiAcpRouter({
   function settleTurnResult(s, turn, result) {
     if (turn.settled) return;
     turn.settled = true;
+    releaseTurnLease(turn);
+    if (typeof turn.resolveAttempt === 'function') {
+      const fn = turn.resolveAttempt;
+      turn.resolveAttempt = null;
+      fn({ kind: 'result', result });
+    }
     if (s.activeTurn === turn) s.activeTurn = null;
     drainClientWrites().finally(() => {
       sendToClient({
@@ -406,6 +465,12 @@ export function createHachimiAcpRouter({
   function settleTurnError(s, turn, detail) {
     if (turn.settled) return;
     turn.settled = true;
+    releaseTurnLease(turn);
+    if (typeof turn.resolveAttempt === 'function') {
+      const fn = turn.resolveAttempt;
+      turn.resolveAttempt = null;
+      fn({ kind: 'error', detail });
+    }
     if (s.activeTurn === turn) s.activeTurn = null;
     drainClientWrites().finally(() => {
       sendToClient(jsonRpcError(turn.promptId, -32603, `turn failed: ${detail}`)).finally(() => {
@@ -576,28 +641,174 @@ export function createHachimiAcpRouter({
           resolveDone = r;
         });
         const turn = {
+          session: s,
           epoch,
           promptId: msg.id,
           cancelled: false,
           settled: false,
           cancellingPromise: null,
+          lease: null,
+          resolveAttempt: null,
           mapper: createGemEventMapper({ cwd: s.cwd }),
           done,
           resolveDone,
         };
         s.activeTurn = turn;
 
-        let runner;
+        const root = resolveHachimiRoot(config.hachimiRoot);
+        const poolCfg = readPoolConfig(root);
+        const isPoolMode = poolCfg.mode === 'pool';
+        const hadGemConvBeforeTurn = Boolean(s.gemConvId);
+        const initiallyBoundAccount = s.account || '';
+        const attemptedAccounts = new Set();
+        const maxAttempts = isPoolMode ? Math.max(2, listGemAccounts(root).length + 2) : 1;
+        let lastError = null;
+
         try {
-          runner = ensureRunner(s);
-          if (typeof runner.applyLive === 'function') {
-            await runner.applyLive({ gemModel: s.model, gemEffort: s.effort });
+          for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (closed || turn.cancelled || turn.settled) break;
+
+            let targetAccount = '';
+            let targetEgressId = null;
+            let targetMaxConcurrent = poolCfg.defaultMaxConcurrent;
+
+            if (isPoolMode) {
+              if (s.account && attempt === 0) {
+                // Strict session affinity: keep the session's bound account
+                const poolStatus = evaluatePoolStatus(root, { leaseTtlMs });
+                const acctStatus = poolStatus.accounts.find((a) => a.account === s.account) || null;
+                targetAccount = s.account;
+                targetEgressId = s.egressId ?? acctStatus?.egressId ?? null;
+                targetMaxConcurrent = acctStatus?.maxConcurrent ?? poolCfg.defaultMaxConcurrent;
+              } else {
+                const pick = selectPoolAccount(root, {
+                  excludeAccounts: attemptedAccounts,
+                  leaseTtlMs,
+                });
+                if (!pick.selected) {
+                  const detail = lastError
+                    ? `${lastError} (pool overflow exhausted: ${pick.reason})`
+                    : `pool scheduling failed: ${pick.reason}`;
+                  if (!initiallyBoundAccount && !s.gemConvId) {
+                    s.account = '';
+                    s.egressId = null;
+                    persistSession(s);
+                  }
+                  settleTurnError(s, turn, detail);
+                  break;
+                }
+                targetAccount = pick.selected.account;
+                targetEgressId = pick.selected.egressId ?? null;
+                targetMaxConcurrent = pick.selected.maxConcurrent;
+                s.account = targetAccount;
+                s.egressId = targetEgressId;
+                persistSession(s);
+              }
+            } else {
+              // Single mode (or unconfigured account-pool.json): 100% original active-account.json precedence
+              targetAccount = resolveSessionAccount(s) || '';
+              targetEgressId = s.egressId ?? config.egressId ?? process.env.HACHIMI_EGRESS_ID ?? null;
+            }
+
+            if (targetAccount) {
+              attemptedAccounts.add(targetAccount);
+              const leaseRes = acquirePoolLease(root, {
+                account: targetAccount,
+                sessionId: s.acpSessionId,
+                turnId: `${turn.epoch}_${attempt}_${randomUUID().slice(0, 8)}`,
+                maxConcurrent: targetMaxConcurrent,
+                enforceLimit: isPoolMode,
+                heartbeatIntervalMs: leaseHeartbeatMs,
+                leaseTtlMs,
+              });
+              if (!leaseRes.acquired) {
+                if (isPoolMode && !hadGemConvBeforeTurn && !s.gemConvId && !initiallyBoundAccount) {
+                  lastError = `Account ${targetAccount} reached concurrency limit (${leaseRes.activeLeases}/${leaseRes.maxConcurrent})`;
+                  continue;
+                }
+                settleTurnError(
+                  s,
+                  turn,
+                  `Account ${targetAccount} reached concurrency limit (${leaseRes.activeLeases}/${leaseRes.maxConcurrent})`,
+                );
+                break;
+              }
+              turn.lease = leaseRes;
+              if (isPoolMode) {
+                try {
+                  recordPoolAccountUsed(root, targetAccount);
+                } catch {}
+              }
+            }
+
+            let resolveAttempt;
+            const attemptOutcome = new Promise((r) => {
+              resolveAttempt = r;
+            });
+            turn.resolveAttempt = resolveAttempt;
+            turn.mapper = createGemEventMapper({ cwd: s.cwd });
+
+            try {
+              const runner = ensureRunner(s, {
+                account: targetAccount,
+                egressId: targetEgressId,
+              });
+              if (typeof runner.applyLive === 'function') {
+                await runner.applyLive({ gemModel: s.model, gemEffort: s.effort });
+              }
+              await runner.startTurn(envelope);
+            } catch (err) {
+              const detail = err instanceof Error ? err.message : String(err);
+              finishAttempt(turn, { kind: 'error', detail });
+            }
+
+            const outcome = await attemptOutcome;
+            turn.resolveAttempt = null;
+            releaseTurnLease(turn);
+
+            if (turn.settled || turn.cancelled || closed) {
+              break;
+            }
+
+            if (outcome.kind === 'result') {
+              settleTurnResult(s, turn, outcome.result);
+              break;
+            }
+
+            const detail = outcome.detail || 'Gemini turn failed';
+            const canOverflow =
+              isPoolMode &&
+              !hadGemConvBeforeTurn &&
+              !s.gemConvId &&
+              isJanusConcurrencyLimitError(detail);
+
+            if (canOverflow && targetAccount) {
+              try {
+                setAccountCooldown(root, targetAccount, {
+                  durationMs: poolCooldownMs,
+                  reason: detail,
+                });
+              } catch {}
+              closeIdleRunner(s);
+              lastError = detail;
+              continue;
+            }
+
+            settleTurnError(s, turn, detail);
+            break;
           }
-          await runner.startTurn(envelope);
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          settleTurnError(s, turn, detail);
-          return;
+
+          if (!turn.settled) {
+            releaseTurnLease(turn);
+            if (!initiallyBoundAccount && !s.gemConvId && isPoolMode) {
+              s.account = '';
+              s.egressId = null;
+              persistSession(s);
+            }
+            settleTurnError(s, turn, lastError || 'pool scheduling exhausted');
+          }
+        } finally {
+          releaseTurnLease(turn);
         }
         await done;
       })
@@ -611,14 +822,7 @@ export function createHachimiAcpRouter({
     if (!s) return;
     await cancelActiveHachimiTurn(s);
     cancelPendingPermissionsForSession(sessionId, 'session closed');
-    const runner = s.runner;
-    s.runner = null;
-    if (runner) {
-      try {
-        if (typeof runner.close === 'function') runner.close();
-        else if (typeof runner.killNow === 'function') runner.killNow();
-      } catch {}
-    }
+    closeIdleRunner(s);
     sessions.delete(sessionId);
   }
 

@@ -115,12 +115,50 @@ $GEM_CLI auth remove <your-email> --yes
 
 ---
 
+## 多账号并发池与独立出口（`gem pool`）
+
+默认保持单账号模式（`mode: "single"`，完全兼容 `active-account.json`）。当需要在多会话 / 多进程场景下提升总并发并自动规避单账号 Janus 15 并发上限时，可启用多账号并发池（默认单账号并发软上限 **14**）：
+
+### 硬性前提：账号必须独立出口
+
+在 `pool` 模式下，每个启用的账号必须同时满足：
+1. `auth.json` 中显式配置了非空 `egressId`，且该出口在 `$HACHIMI_ROOT/private/guard.json` 中存在有效配置；
+2. 任意两个启用账号**不得共用同一 `egressId`**，也**不得解析到相同的代理出口端点（`host:port` 或 `expectedIp` 冲突）**。
+
+任何不满足独立出口条件的账号会被标记为 `ineligible` 并附明确原因，`gem pool status` / `enable` / `set` 均会显式拦截或告警，**绝不静默允许共享出口入池**。
+
+### CLI 管理命令（纯本地操作，零网络请求）
+
+```bash
+GEM_CLI="node /path/to/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts"
+
+# 查看当前池模式、各账号实时并发租约 (leases/max)、独立出口健康态与冷却倒计时
+$GEM_CLI pool status
+$GEM_CLI pool status --json
+
+# 配置单账号并发软上限（1–15，默认 14）或启用/禁用该账号参与调度
+$GEM_CLI pool set <account-a@example.com> --max 14 --enabled true
+$GEM_CLI pool set <account-b@example.com> --max 14 --enabled true
+
+# 开启 / 关闭并发池（原子 0600 写入 $HACHIMI_ROOT/state/account-pool.json）
+$GEM_CLI pool enable
+$GEM_CLI pool disable
+```
+
+### 调度与租约机制
+
+- **跨进程目录式租约账本**：运行中的轮次在 `$HACHIMI_ROOT/state/leases/<account>/<pid>-<turnId>.json`（目录 `0700`、文件 `0600`）写入心跳租约，长轮次每 30 秒续期，正常结束 / 取消 / 异常 / 进程退出时立即释放；扫描时自动回收已退出的僵尸 PID（`ESRCH`）与超过 120 秒未续期的过期槽位。
+- **会话亲和性与均衡调度**：新会话首次 `session/prompt` 按「过滤 `ineligible` / 冷却中 / 满载 → 最少活跃并发（least-loaded）→ 最近使用最久（LRU）」选号，并将绑定结果持久化到 `~/.dsh/state/hachimi-sessions/<sessionId>.json` 的 `account` 字段；同会话后续轮次与跨进程 `session/load` 严格沿用已绑定账号（除非用户显式执行 `/hachimi-account use <email>`）。
+- **首轮自动溢出与短冷却**：仅当新会话尚未建立 `gemConvId`（首轮）且上游返回 Janus 并发上限 / 15 任务限制 / `RESOURCE_EXHAUSTED` / `429` 时，自动写入 60 秒短冷却（`$HACHIMI_ROOT/state/account-cooldowns.json`，`0600`）、释放当前租约并自动切换到池内下一个可用账号；一旦已建立 `gemConvId`，绝不中途换号。
+
+---
+
 ## ACP 斜杠命令（零 Gemini 轮次消耗）
 
 在 Orca / DSH ACP 会话中可直接输入以下命令（无论当前模型是 `hachimi/*` 还是 DeepSeek 均可使用，不消耗 Gemini 对话轮次）：
 
 - `/hachimi-quota [--force] [<email>]`：查询 5 小时 / 7 天配额窗口与重置时间。
-- `/hachimi-account` 或 `/hachimi-account list`：列出已登录账号、当前活跃账号、出口 ID 与令牌过期时间（绝不输出任何 Token/密钥）。
+- `/hachimi-account` 或 `/hachimi-account list`：列出池模式状态、当前活跃账号、当前会话绑定账号、各账号实时 `leases/max`、出口 ID、独立出口健康态、冷却倒计时与令牌过期时间（绝不输出任何 Token/密钥）。
 - `/hachimi-account use <email>`：校验账号存在，更新 `$HACHIMI_ROOT/state/active-account.json` 与当前会话账号；**对新轮次与新会话生效，不会中断正在执行的轮次**。
 
 账号解析优先级（`quota.mjs` 与 `router.mjs` 统一遵守）：

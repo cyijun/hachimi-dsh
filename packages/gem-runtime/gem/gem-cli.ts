@@ -23,6 +23,14 @@ import {
   runGemTurn,
   type FetchGemQuotaResult,
 } from './gem-client.ts';
+import {
+  disablePoolMode,
+  enablePoolMode,
+  evaluatePoolStatus,
+  parseStrictMaxConcurrent,
+  setPoolAccountConfig,
+  type PoolStatusSnapshot,
+} from './gem-pool.ts';
 
 // Default runtime root resolves from HACHIMI_ROOT or ~/.hachimi via resolveHachimiRoot().
 
@@ -127,6 +135,11 @@ Usage:
   gem auth status [--with-quota]                       Alias for auth list
   gem auth use <email>                                 Set default active account
   gem auth remove <email> [--yes]                      Remove stored account credentials
+  gem pool status [--json]                             Show concurrency pool mode, leases & independent egress health
+  gem pool enable [--json]                             Enable multi-account pool mode (requires independent egress)
+  gem pool disable [--json]                            Disable pool mode and return to single-account mode
+  gem pool set <email> [--max <1-15>] [--enabled true|false] [--json]
+                                                       Configure per-account pool concurrency cap (default 14) & status
   gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
   gem models                                           List supported Janus models & efforts
   gem run --prompt <text> [--account <email>] [--cwd <dir>] [--mode task|cloud-task|deep-research]
@@ -250,6 +263,123 @@ Usage:
     }
 
     stderr(`Unknown auth subcommand: ${sub}\n`);
+    return 2;
+  }
+
+  if (cmd === 'pool') {
+    const sub = pos[1] || 'status';
+
+    const formatPoolText = (st: PoolStatusSnapshot): string => {
+      const lines = [
+        `Pool mode: ${st.mode} (defaultMaxConcurrent=${st.defaultMaxConcurrent}, activeAccount=${st.activeAccount || 'none'})`,
+        `Capacity: ${st.totalActiveLeases}/${st.totalCapacity} active leases (eligible: ${st.eligibleCount}/${st.enabledCount} enabled)`,
+      ];
+      if (!st.accounts.length) {
+        lines.push('  (no accounts configured)');
+      } else {
+        for (const a of st.accounts) {
+          const stateTag = !a.enabled ? 'disabled' : a.eligible ? 'enabled, eligible' : 'enabled, INELIGIBLE';
+          const activeTag = a.active ? ' (active)' : '';
+          const egressDetail = a.independentEgress.ok
+            ? `${a.egressId} (${a.endpoint} -> ${a.expectedIp})`
+            : `${a.egressId || 'none'} (INVALID: ${a.independentEgress.reason})`;
+          const cdText = a.cooldownRemainingMs > 0 ? `${Math.ceil(a.cooldownRemainingMs / 1000)}s` : 'none';
+          lines.push(
+            `  ${a.account} [${stateTag}]${activeTag}  leases=${a.activeLeases}/${a.maxConcurrent}  egress=${egressDetail}  cooldown=${cdText}`,
+          );
+        }
+      }
+      if (st.warnings.length > 0) {
+        lines.push('Warnings:');
+        for (const w of st.warnings) {
+          lines.push(`  - ${w}`);
+        }
+      }
+      return lines.join('\n') + '\n';
+    };
+
+    if (sub === 'status') {
+      const status = evaluatePoolStatus(root);
+      if (flags.json) {
+        stdout(JSON.stringify(status, null, 2) + '\n');
+      } else {
+        stdout(formatPoolText(status));
+      }
+      return 0;
+    }
+
+    if (sub === 'enable') {
+      const res = enablePoolMode(root);
+      if (flags.json) {
+        stdout(JSON.stringify(res, null, 2) + '\n');
+      } else if (!res.ok) {
+        stderr(`${res.error}\n`);
+        stdout(formatPoolText(res.status));
+      } else {
+        stdout(`Pool mode enabled (eligible=${res.status.eligibleCount}, totalCapacity=${res.status.totalCapacity}).\n`);
+        stdout(formatPoolText(res.status));
+      }
+      return res.ok ? 0 : 1;
+    }
+
+    if (sub === 'disable') {
+      const res = disablePoolMode(root);
+      if (flags.json) {
+        stdout(JSON.stringify(res, null, 2) + '\n');
+      } else {
+        stdout('Pool mode disabled (mode=single).\n');
+      }
+      return 0;
+    }
+
+    if (sub === 'set') {
+      const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      if (!target) {
+        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false]\n');
+        return 2;
+      }
+      let maxConcurrent: number | undefined;
+      if (flags.max !== undefined) {
+        try {
+          maxConcurrent = parseStrictMaxConcurrent(flags.max);
+        } catch (err) {
+          stderr(`${(err as Error).message}\n`);
+          return 2;
+        }
+      }
+      let enabled: boolean | undefined;
+      if (flags.enabled !== undefined) {
+        const rawEnabled = typeof flags.enabled === 'boolean' ? String(flags.enabled) : String(flags.enabled).trim().toLowerCase();
+        if (rawEnabled === 'true' || rawEnabled === '1') {
+          enabled = true;
+        } else if (rawEnabled === 'false' || rawEnabled === '0') {
+          enabled = false;
+        } else {
+          stderr(`Invalid --enabled value "${String(flags.enabled)}": expected true or false\n`);
+          return 2;
+        }
+      }
+
+      const res = setPoolAccountConfig(root, target, { maxConcurrent, enabled });
+      if (flags.json) {
+        stdout(JSON.stringify(res, null, 2) + '\n');
+      } else if (!res.ok) {
+        stderr(`${res.error}\n`);
+      } else {
+        const acct = res.account;
+        stdout(
+          `Updated ${target}: enabled=${acct?.enabled ? 'true' : 'false'}, maxConcurrent=${acct?.maxConcurrent ?? res.status.defaultMaxConcurrent}, eligible=${acct?.eligible ? 'true' : 'false'}\n`,
+        );
+        if (res.warnings.length > 0) {
+          for (const w of res.warnings) {
+            stderr(`Warning: ${w}\n`);
+          }
+        }
+      }
+      return res.ok ? 0 : 1;
+    }
+
+    stderr(`Unknown pool subcommand: ${sub}\n`);
     return 2;
   }
 

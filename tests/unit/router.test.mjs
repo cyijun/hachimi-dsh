@@ -40,7 +40,7 @@ function createMockHarness({ runnerFactory, quotaFn, config = {} } = {}) {
 
   const router = createHachimiAcpRouter({
     wire: { readable: clientToAgent, writable: agentToClient },
-    config: { permissionMode: 'ask', ...config },
+    config: { hachimiRoot: join(dir, 'hachimi-root'), permissionMode: 'ask', ...config },
     sessionStore,
     runnerFactory,
     quotaFn,

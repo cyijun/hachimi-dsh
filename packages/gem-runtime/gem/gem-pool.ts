@@ -1,0 +1,1103 @@
+// Cross-process multi-account concurrency pool, independent-egress enforcement,
+// lock-free directory-based lease ledger, short cooldowns, and least-loaded + LRU scheduler.
+import { randomBytes, randomUUID } from 'node:crypto';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { dirname, join } from 'node:path';
+import { loadGuardConfigFor, type GuardConfig } from '../guard-config.ts';
+import { listGemAccounts, readActiveAccount, readGemAuth, type GemAccountSummary } from './gem-auth.ts';
+
+export const POOL_CONFIG_VERSION = 1;
+export const POOL_DEFAULT_MAX_CONCURRENT = 14;
+export const POOL_MIN_MAX_CONCURRENT = 1;
+export const POOL_MAX_CONCURRENT_HARD_CAP = 15;
+export const POOL_DEFAULT_LEASE_HEARTBEAT_MS = 30_000;
+export const POOL_DEFAULT_LEASE_TTL_MS = 120_000;
+export const POOL_DEFAULT_COOLDOWN_MS = 60_000;
+
+export type PoolMode = 'single' | 'pool';
+
+export interface PoolAccountConfig {
+  enabled: boolean;
+  maxConcurrent?: number;
+}
+
+export interface AccountPoolConfig {
+  version: number;
+  mode: PoolMode;
+  defaultMaxConcurrent: number;
+  accounts: Record<string, PoolAccountConfig>;
+}
+
+export interface PoolLeaseRecord {
+  account: string;
+  pid: number;
+  sessionId: string;
+  turnId: string;
+  startedAt: number;
+  heartbeatAt: number;
+}
+
+export interface PoolLeaseHandle {
+  acquired: true;
+  record: PoolLeaseRecord;
+  filePath: string;
+  refresh(): boolean;
+  release(): boolean;
+  startHeartbeat(): void;
+  stopHeartbeat(): void;
+}
+
+export interface PoolLeaseRejected {
+  acquired: false;
+  reason: 'capacity_reached';
+  account: string;
+  activeLeases: number;
+  maxConcurrent: number;
+}
+
+export type AcquireLeaseResult = PoolLeaseHandle | PoolLeaseRejected;
+
+export interface AccountCooldownRecord {
+  account: string;
+  until: number;
+  reason: string;
+  updatedAt: number;
+}
+
+export interface IndependentEgressCheck {
+  ok: boolean;
+  reason: string | null;
+  egressId: string | null;
+  endpoint: string | null;
+  expectedIp: string | null;
+}
+
+export interface PoolAccountStatus {
+  account: string;
+  enabled: boolean;
+  eligible: boolean;
+  ineligibleReasons: string[];
+  egressId: string | null;
+  endpoint: string | null;
+  expectedIp: string | null;
+  independentEgress: IndependentEgressCheck;
+  activeLeases: number;
+  leases: PoolLeaseRecord[];
+  maxConcurrent: number;
+  cooldownUntil: number | null;
+  cooldownRemainingMs: number;
+  cooldownReason: string | null;
+  lastUsedAt: number;
+  active: boolean;
+  hasRefreshToken: boolean;
+  expiresAt: number;
+}
+
+export interface PoolStatusSnapshot {
+  mode: PoolMode;
+  defaultMaxConcurrent: number;
+  activeAccount: string | null;
+  totalActiveLeases: number;
+  totalCapacity: number;
+  enabledCount: number;
+  eligibleCount: number;
+  reapedLeases: number;
+  accounts: PoolAccountStatus[];
+  warnings: string[];
+  evaluatedAt: number;
+}
+
+export interface ScanLeasesOptions {
+  now?: number;
+  leaseTtlMs?: number;
+  isPidAlive?: (pid: number) => boolean;
+  reap?: boolean;
+}
+
+export interface AcquirePoolLeaseOptions {
+  account: string;
+  sessionId: string;
+  turnId?: string;
+  pid?: number;
+  maxConcurrent?: number;
+  enforceLimit?: boolean;
+  heartbeatIntervalMs?: number;
+  leaseTtlMs?: number;
+  autoHeartbeat?: boolean;
+  now?: () => number;
+  isPidAlive?: (pid: number) => boolean;
+}
+
+export interface EvaluatePoolOptions extends ScanLeasesOptions {
+  configOverride?: AccountPoolConfig;
+}
+
+export interface SelectPoolAccountOptions extends ScanLeasesOptions {
+  excludeAccounts?: Iterable<string>;
+}
+
+export interface PoolMutationResult {
+  ok: boolean;
+  error?: string;
+  warnings: string[];
+  account?: PoolAccountStatus;
+  status: PoolStatusSnapshot;
+}
+
+const liveLeaseFiles = new Set<string>();
+let exitHookRegistered = false;
+
+function ensureExitCleanupHook(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.on('exit', () => {
+    for (const filePath of [...liveLeaseFiles]) {
+      try {
+        unlinkSync(filePath);
+      } catch {}
+      liveLeaseFiles.delete(filePath);
+    }
+  });
+}
+
+function ensureDir0700(dirPath: string): void {
+  mkdirSync(dirPath, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dirPath, 0o700);
+  } catch {}
+}
+
+function atomicWriteJson0600(filePath: string, data: unknown): void {
+  ensureDir0700(dirname(filePath));
+  const tmp = `${filePath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`;
+  writeFileSync(tmp, JSON.stringify(data, null, 2) + '\n', { mode: 0o600 });
+  try {
+    chmodSync(tmp, 0o600);
+  } catch {}
+  renameSync(tmp, filePath);
+}
+
+function safeUnlink(filePath: string): boolean {
+  try {
+    unlinkSync(filePath);
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException | null)?.code === 'ENOENT') return false;
+    return false;
+  }
+}
+
+export function safePoolAccountKey(account: string): string {
+  const raw = String(account || '').trim();
+  if (!raw || raw.includes('/') || raw.includes('\\') || raw.includes('\0') || raw === '.' || raw === '..') {
+    throw new Error('gem-pool: invalid account');
+  }
+  const safe = raw.replace(/[^a-zA-Z0-9._@-]/g, '_');
+  if (!safe || safe === '.' || safe === '..') {
+    throw new Error('gem-pool: account is required');
+  }
+  return safe;
+}
+
+function sanitizeTurnId(turnId?: string): string {
+  const raw = String(turnId || '').trim();
+  const base = raw || randomUUID().replace(/-/g, '').slice(0, 16);
+  const safe = base.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 64);
+  return safe || randomBytes(8).toString('hex');
+}
+
+export function accountPoolConfigPath(root: string): string {
+  return join(root, 'state', 'account-pool.json');
+}
+
+export function accountCooldownsPath(root: string): string {
+  return join(root, 'state', 'account-cooldowns.json');
+}
+
+export function poolUsagePath(root: string): string {
+  return join(root, 'state', 'pool-usage.json');
+}
+
+export function leasesRootDir(root: string): string {
+  return join(root, 'state', 'leases');
+}
+
+export function accountLeasesDir(root: string, account: string): string {
+  return join(leasesRootDir(root), safePoolAccountKey(account));
+}
+
+export function clampMaxConcurrent(value: unknown, fallback = POOL_DEFAULT_MAX_CONCURRENT): number {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const rounded = Math.trunc(n);
+  if (rounded < POOL_MIN_MAX_CONCURRENT) return POOL_MIN_MAX_CONCURRENT;
+  if (rounded > POOL_MAX_CONCURRENT_HARD_CAP) return POOL_MAX_CONCURRENT_HARD_CAP;
+  return rounded;
+}
+
+export function parseStrictMaxConcurrent(value: unknown): number {
+  const raw = typeof value === 'string' ? value.trim() : value;
+  const n = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isInteger(n) || n < POOL_MIN_MAX_CONCURRENT || n > POOL_MAX_CONCURRENT_HARD_CAP) {
+    throw new Error(
+      `Invalid maxConcurrent "${String(value)}": must be an integer between ${POOL_MIN_MAX_CONCURRENT} and ${POOL_MAX_CONCURRENT_HARD_CAP}`,
+    );
+  }
+  return n;
+}
+
+export function readPoolConfig(root: string): AccountPoolConfig {
+  const fallback: AccountPoolConfig = {
+    version: POOL_CONFIG_VERSION,
+    mode: 'single',
+    defaultMaxConcurrent: POOL_DEFAULT_MAX_CONCURRENT,
+    accounts: {},
+  };
+  const p = accountPoolConfigPath(root);
+  if (!existsSync(p)) return fallback;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as Partial<AccountPoolConfig> | null;
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const mode: PoolMode = parsed.mode === 'pool' ? 'pool' : 'single';
+    const defaultMaxConcurrent = clampMaxConcurrent(parsed.defaultMaxConcurrent, POOL_DEFAULT_MAX_CONCURRENT);
+    const accounts: Record<string, PoolAccountConfig> = {};
+    if (parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
+      for (const [email, entry] of Object.entries(parsed.accounts)) {
+        const trimmed = String(email || '').trim();
+        if (!trimmed || !entry || typeof entry !== 'object') continue;
+        const rec = entry as Partial<PoolAccountConfig>;
+        const cfgEntry: PoolAccountConfig = {
+          enabled: rec.enabled !== false,
+        };
+        if (rec.maxConcurrent !== undefined && rec.maxConcurrent !== null) {
+          cfgEntry.maxConcurrent = clampMaxConcurrent(rec.maxConcurrent, defaultMaxConcurrent);
+        }
+        accounts[trimmed] = cfgEntry;
+      }
+    }
+    return {
+      version: POOL_CONFIG_VERSION,
+      mode,
+      defaultMaxConcurrent,
+      accounts,
+    };
+  } catch {
+    return fallback;
+  }
+}
+
+export function writePoolConfig(root: string, patch: Partial<AccountPoolConfig>): AccountPoolConfig {
+  const prev = readPoolConfig(root);
+  const next: AccountPoolConfig = {
+    version: POOL_CONFIG_VERSION,
+    mode: patch.mode === 'pool' ? 'pool' : patch.mode === 'single' ? 'single' : prev.mode,
+    defaultMaxConcurrent:
+      patch.defaultMaxConcurrent !== undefined
+        ? clampMaxConcurrent(patch.defaultMaxConcurrent, prev.defaultMaxConcurrent)
+        : prev.defaultMaxConcurrent,
+    accounts: patch.accounts !== undefined ? { ...patch.accounts } : { ...prev.accounts },
+  };
+  atomicWriteJson0600(accountPoolConfigPath(root), next);
+  return next;
+}
+
+export function readAccountCooldowns(
+  root: string,
+  opts: { now?: number; prune?: boolean } = {},
+): Record<string, AccountCooldownRecord> {
+  const nowMs = opts.now ?? Date.now();
+  const prune = opts.prune !== false;
+  const p = accountCooldownsPath(root);
+  if (!existsSync(p)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
+      cooldowns?: Record<string, Partial<AccountCooldownRecord>>;
+    } | null;
+    const rawMap = parsed?.cooldowns && typeof parsed.cooldowns === 'object' ? parsed.cooldowns : {};
+    const active: Record<string, AccountCooldownRecord> = {};
+    let hadExpired = false;
+    for (const [email, rec] of Object.entries(rawMap)) {
+      const until = Number(rec?.until || 0);
+      if (Number.isFinite(until) && until > nowMs) {
+        active[email] = {
+          account: String(rec?.account || email),
+          until,
+          reason: String(rec?.reason || 'concurrency_limit'),
+          updatedAt: Number(rec?.updatedAt || 0),
+        };
+      } else {
+        hadExpired = true;
+      }
+    }
+    if (prune && hadExpired) {
+      try {
+        atomicWriteJson0600(p, { version: POOL_CONFIG_VERSION, cooldowns: active });
+      } catch {}
+    }
+    return active;
+  } catch {
+    return {};
+  }
+}
+
+export function setAccountCooldown(
+  root: string,
+  account: string,
+  opts: { durationMs?: number; reason?: string; now?: number } = {},
+): AccountCooldownRecord {
+  const trimmed = String(account || '').trim();
+  if (!trimmed) throw new Error('gem-pool: account is required for cooldown');
+  const nowMs = opts.now ?? Date.now();
+  const durationMs = Math.max(1000, Number(opts.durationMs ?? POOL_DEFAULT_COOLDOWN_MS) || POOL_DEFAULT_COOLDOWN_MS);
+  const current = readAccountCooldowns(root, { now: nowMs, prune: false });
+  const record: AccountCooldownRecord = {
+    account: trimmed,
+    until: nowMs + durationMs,
+    reason: String(opts.reason || 'concurrency_limit').slice(0, 300),
+    updatedAt: nowMs,
+  };
+  current[trimmed] = record;
+  atomicWriteJson0600(accountCooldownsPath(root), {
+    version: POOL_CONFIG_VERSION,
+    cooldowns: current,
+  });
+  return record;
+}
+
+export function clearAccountCooldown(root: string, account: string): boolean {
+  const trimmed = String(account || '').trim();
+  const p = accountCooldownsPath(root);
+  if (!trimmed || !existsSync(p)) return false;
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
+      cooldowns?: Record<string, AccountCooldownRecord>;
+    } | null;
+    const rawMap = parsed?.cooldowns && typeof parsed.cooldowns === 'object' ? { ...parsed.cooldowns } : {};
+    if (!(trimmed in rawMap)) return false;
+    delete rawMap[trimmed];
+    atomicWriteJson0600(p, { version: POOL_CONFIG_VERSION, cooldowns: rawMap });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function readPoolUsage(root: string): Record<string, number> {
+  const p = poolUsagePath(root);
+  if (!existsSync(p)) return {};
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as { lastUsedAt?: Record<string, unknown> } | null;
+    const raw = parsed?.lastUsedAt && typeof parsed.lastUsedAt === 'object' ? parsed.lastUsedAt : {};
+    const out: Record<string, number> = {};
+    for (const [k, v] of Object.entries(raw)) {
+      const n = Number(v);
+      if (Number.isFinite(n) && n > 0) out[k] = n;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function recordPoolAccountUsed(root: string, account: string, now?: number): number {
+  const trimmed = String(account || '').trim();
+  if (!trimmed) return 0;
+  const ts = now ?? Date.now();
+  const usage = readPoolUsage(root);
+  usage[trimmed] = ts;
+  atomicWriteJson0600(poolUsagePath(root), {
+    version: POOL_CONFIG_VERSION,
+    lastUsedAt: usage,
+  });
+  return ts;
+}
+
+export function defaultIsPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'EPERM';
+  }
+}
+
+function scanLeaseDirectory(
+  dir: string,
+  opts: ScanLeasesOptions = {},
+): { leases: Array<{ record: PoolLeaseRecord; fileName: string; filePath: string }>; reaped: number } {
+  const nowMs = opts.now ?? Date.now();
+  const leaseTtlMs = Math.max(1000, Number(opts.leaseTtlMs ?? POOL_DEFAULT_LEASE_TTL_MS) || POOL_DEFAULT_LEASE_TTL_MS);
+  const checkPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
+  const reap = opts.reap !== false;
+
+  if (!existsSync(dir)) return { leases: [], reaped: 0 };
+
+  const leases: Array<{ record: PoolLeaseRecord; fileName: string; filePath: string }> = [];
+  let reaped = 0;
+
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return { leases: [], reaped: 0 };
+  }
+
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const filePath = join(dir, entry.name);
+
+    // Clean up orphaned .tmp files older than TTL
+    if (entry.name.includes('.tmp.')) {
+      if (reap) {
+        try {
+          const st = statSync(filePath);
+          if (nowMs - st.mtimeMs > leaseTtlMs) {
+            if (safeUnlink(filePath)) reaped++;
+          }
+        } catch {}
+      }
+      continue;
+    }
+
+    if (!entry.name.endsWith('.json')) continue;
+
+    let parsed: Partial<PoolLeaseRecord> | null = null;
+    try {
+      parsed = JSON.parse(readFileSync(filePath, 'utf8')) as Partial<PoolLeaseRecord>;
+    } catch {
+      if (reap) {
+        try {
+          const st = statSync(filePath);
+          if (nowMs - st.mtimeMs > 5000) {
+            if (safeUnlink(filePath)) reaped++;
+          }
+        } catch {}
+      }
+      continue;
+    }
+
+    const pid = Number(parsed?.pid);
+    const startedAt = Number(parsed?.startedAt || 0);
+    const heartbeatAt = Number(parsed?.heartbeatAt || startedAt || 0);
+    const account = typeof parsed?.account === 'string' ? parsed.account.trim() : '';
+    const sessionId = typeof parsed?.sessionId === 'string' ? parsed.sessionId : '';
+    const turnId = typeof parsed?.turnId === 'string' ? parsed.turnId : '';
+
+    const invalid = !account || !Number.isInteger(pid) || pid <= 0 || !Number.isFinite(heartbeatAt) || heartbeatAt <= 0;
+    const deadPid = !invalid && !checkPidAlive(pid);
+    const expired = !invalid && nowMs - heartbeatAt > leaseTtlMs;
+
+    if (invalid || deadPid || expired) {
+      if (reap && safeUnlink(filePath)) {
+        reaped++;
+      }
+      continue;
+    }
+
+    leases.push({
+      fileName: entry.name,
+      filePath,
+      record: {
+        account,
+        pid,
+        sessionId,
+        turnId,
+        startedAt: Number.isFinite(startedAt) && startedAt > 0 ? startedAt : heartbeatAt,
+        heartbeatAt,
+      },
+    });
+  }
+
+  leases.sort((a, b) => {
+    if (a.record.startedAt !== b.record.startedAt) return a.record.startedAt - b.record.startedAt;
+    return a.fileName.localeCompare(b.fileName);
+  });
+
+  return { leases, reaped };
+}
+
+export function scanAccountLeases(
+  root: string,
+  account: string,
+  opts: ScanLeasesOptions = {},
+): { leases: PoolLeaseRecord[]; reaped: number } {
+  const dir = accountLeasesDir(root, account);
+  const res = scanLeaseDirectory(dir, opts);
+  return {
+    leases: res.leases.map((x) => x.record),
+    reaped: res.reaped,
+  };
+}
+
+export function scanAllLeases(
+  root: string,
+  opts: ScanLeasesOptions = {},
+): { byAccount: Record<string, PoolLeaseRecord[]>; total: number; reaped: number } {
+  const baseDir = leasesRootDir(root);
+  const byAccount: Record<string, PoolLeaseRecord[]> = {};
+  let total = 0;
+  let reaped = 0;
+  if (!existsSync(baseDir)) return { byAccount, total, reaped };
+
+  let entries;
+  try {
+    entries = readdirSync(baseDir, { withFileTypes: true });
+  } catch {
+    return { byAccount, total, reaped };
+  }
+
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const subDir = join(baseDir, entry.name);
+    const res = scanLeaseDirectory(subDir, opts);
+    reaped += res.reaped;
+    for (const item of res.leases) {
+      const acct = item.record.account;
+      if (!byAccount[acct]) byAccount[acct] = [];
+      byAccount[acct].push(item.record);
+      total++;
+    }
+  }
+  return { byAccount, total, reaped };
+}
+
+export function releasePoolLease(filePath: string): boolean {
+  liveLeaseFiles.delete(filePath);
+  return safeUnlink(filePath);
+}
+
+export function acquirePoolLease(root: string, opts: AcquirePoolLeaseOptions): AcquireLeaseResult {
+  const account = String(opts.account || '').trim();
+  if (!account) throw new Error('gem-pool: account is required to acquire lease');
+
+  const nowFn = opts.now ?? (() => Date.now());
+  const nowMs = nowFn();
+  const pid = Number.isInteger(opts.pid) && (opts.pid as number) > 0 ? (opts.pid as number) : process.pid;
+  const turnId = sanitizeTurnId(opts.turnId);
+  const leaseTtlMs = Math.max(1000, Number(opts.leaseTtlMs ?? POOL_DEFAULT_LEASE_TTL_MS) || POOL_DEFAULT_LEASE_TTL_MS);
+  const heartbeatIntervalMs = Math.max(
+    50,
+    Number(opts.heartbeatIntervalMs ?? POOL_DEFAULT_LEASE_HEARTBEAT_MS) || POOL_DEFAULT_LEASE_HEARTBEAT_MS,
+  );
+  const enforceLimit = opts.enforceLimit !== false && opts.maxConcurrent !== undefined;
+  const maxConcurrent =
+    opts.maxConcurrent !== undefined
+      ? clampMaxConcurrent(opts.maxConcurrent, POOL_DEFAULT_MAX_CONCURRENT)
+      : POOL_DEFAULT_MAX_CONCURRENT;
+  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
+
+  const dir = accountLeasesDir(root, account);
+  ensureDir0700(leasesRootDir(root));
+  ensureDir0700(dir);
+
+  const preScan = scanLeaseDirectory(dir, { now: nowMs, leaseTtlMs, isPidAlive, reap: true });
+  if (enforceLimit && preScan.leases.length >= maxConcurrent) {
+    return {
+      acquired: false,
+      reason: 'capacity_reached',
+      account,
+      activeLeases: preScan.leases.length,
+      maxConcurrent,
+    };
+  }
+
+  const fileName = `${pid}-${turnId}.json`;
+  const filePath = join(dir, fileName);
+  const record: PoolLeaseRecord = {
+    account,
+    pid,
+    sessionId: String(opts.sessionId || ''),
+    turnId,
+    startedAt: nowMs,
+    heartbeatAt: nowMs,
+  };
+
+  atomicWriteJson0600(filePath, record);
+
+  // Optimistic cross-process race check: if concurrent processes oversubscribed maxConcurrent,
+  // deterministically keep the earliest maxConcurrent leases and back off if we lost the tie.
+  if (enforceLimit) {
+    const postScan = scanLeaseDirectory(dir, { now: nowFn(), leaseTtlMs, isPidAlive, reap: true });
+    if (postScan.leases.length > maxConcurrent) {
+      const rank = postScan.leases.findIndex((item) => item.fileName === fileName);
+      if (rank === -1 || rank >= maxConcurrent) {
+        safeUnlink(filePath);
+        return {
+          acquired: false,
+          reason: 'capacity_reached',
+          account,
+          activeLeases: Math.max(maxConcurrent, postScan.leases.length - 1),
+          maxConcurrent,
+        };
+      }
+    }
+  }
+
+  ensureExitCleanupHook();
+  liveLeaseFiles.add(filePath);
+
+  let released = false;
+  let timer: ReturnType<typeof setInterval> | null = null;
+
+  const stopHeartbeat = (): void => {
+    if (timer) {
+      clearInterval(timer);
+      timer = null;
+    }
+  };
+
+  const refresh = (): boolean => {
+    if (released) return false;
+    try {
+      record.heartbeatAt = nowFn();
+      atomicWriteJson0600(filePath, record);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const startHeartbeat = (): void => {
+    if (released || timer) return;
+    timer = setInterval(() => {
+      refresh();
+    }, heartbeatIntervalMs);
+    timer.unref?.();
+  };
+
+  const release = (): boolean => {
+    if (released) return false;
+    released = true;
+    stopHeartbeat();
+    return releasePoolLease(filePath);
+  };
+
+  if (opts.autoHeartbeat !== false) {
+    startHeartbeat();
+  }
+
+  return {
+    acquired: true,
+    record,
+    filePath,
+    refresh,
+    release,
+    startHeartbeat,
+    stopHeartbeat,
+  };
+}
+
+interface EgressResolution {
+  egressId: string | null;
+  endpoint: string | null;
+  expectedIp: string | null;
+  individualError: string | null;
+}
+
+function resolveAccountEgressForPool(root: string, egressIdRaw: string | null | undefined): EgressResolution {
+  const egressId = typeof egressIdRaw === 'string' ? egressIdRaw.trim() : '';
+  if (!egressId) {
+    return {
+      egressId: null,
+      endpoint: null,
+      expectedIp: null,
+      individualError: 'missing explicit egressId in auth.json',
+    };
+  }
+  let guardCfg: GuardConfig | null = null;
+  try {
+    guardCfg = loadGuardConfigFor(root, egressId);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      egressId,
+      endpoint: null,
+      expectedIp: null,
+      individualError: `egress "${egressId}" invalid in guard.json: ${msg}`,
+    };
+  }
+  if (!guardCfg) {
+    return {
+      egressId,
+      endpoint: null,
+      expectedIp: null,
+      individualError: `guard.json not found for egress "${egressId}"`,
+    };
+  }
+  const endpoint = `${guardCfg.egress.host}:${guardCfg.egress.port}`;
+  const expectedIp = guardCfg.egress.expectedIp;
+  return {
+    egressId: guardCfg.egress.id,
+    endpoint,
+    expectedIp,
+    individualError: null,
+  };
+}
+
+export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {}): PoolStatusSnapshot {
+  const nowMs = opts.now ?? Date.now();
+  const config = opts.configOverride ?? readPoolConfig(root);
+  const activeAccount = readActiveAccount(root);
+  const authAccounts = listGemAccounts(root);
+  const authMap = new Map<string, GemAccountSummary>();
+  for (const a of authAccounts) {
+    authMap.set(a.account, a);
+  }
+
+  const allEmails = new Set<string>([
+    ...authMap.keys(),
+    ...Object.keys(config.accounts || {}),
+  ]);
+  const sortedEmails = [...allEmails].sort((a, b) => a.localeCompare(b));
+
+  const leaseScan = scanAllLeases(root, opts);
+  const cooldowns = readAccountCooldowns(root, { now: nowMs, prune: true });
+  const usage = readPoolUsage(root);
+
+  // First pass: resolve each account's auth + individual egress
+  interface DraftEntry {
+    account: string;
+    auth: GemAccountSummary | null;
+    enabled: boolean;
+    maxConcurrent: number;
+    egress: EgressResolution;
+  }
+
+  const drafts: DraftEntry[] = sortedEmails.map((email) => {
+    const auth = authMap.get(email) ?? null;
+    const cfg = config.accounts[email];
+    const enabled = cfg !== undefined ? cfg.enabled !== false : true;
+    const maxConcurrent = clampMaxConcurrent(cfg?.maxConcurrent, config.defaultMaxConcurrent);
+    const egress = auth
+      ? resolveAccountEgressForPool(root, auth.egressId)
+      : {
+          egressId: null,
+          endpoint: null,
+          expectedIp: null,
+          individualError: 'account not authenticated',
+        };
+    return { account: email, auth, enabled, maxConcurrent, egress };
+  });
+
+  // Second pass: detect shared egressId / proxy host:port / expectedIp conflicts among ENABLED accounts
+  const byEgressId = new Map<string, string[]>();
+  const byEndpoint = new Map<string, string[]>();
+  const byExpectedIp = new Map<string, string[]>();
+
+  for (const d of drafts) {
+    if (!d.enabled || !d.auth || d.egress.individualError) continue;
+    if (d.egress.egressId) {
+      const list = byEgressId.get(d.egress.egressId) ?? [];
+      list.push(d.account);
+      byEgressId.set(d.egress.egressId, list);
+    }
+    if (d.egress.endpoint) {
+      const list = byEndpoint.get(d.egress.endpoint) ?? [];
+      list.push(d.account);
+      byEndpoint.set(d.egress.endpoint, list);
+    }
+    if (d.egress.expectedIp) {
+      const list = byExpectedIp.get(d.egress.expectedIp) ?? [];
+      list.push(d.account);
+      byExpectedIp.set(d.egress.expectedIp, list);
+    }
+  }
+
+  const warnings: string[] = [];
+  const accounts: PoolAccountStatus[] = [];
+  let totalCapacity = 0;
+  let enabledCount = 0;
+  let eligibleCount = 0;
+
+  for (const d of drafts) {
+    const egressErrors: string[] = [];
+    const ineligibleReasons: string[] = [];
+
+    if (!d.auth) {
+      egressErrors.push('account not authenticated');
+    } else if (d.egress.individualError) {
+      egressErrors.push(d.egress.individualError);
+    }
+
+    if (d.enabled) {
+      enabledCount++;
+      if (d.auth && !d.egress.individualError) {
+        const sameId = (d.egress.egressId ? byEgressId.get(d.egress.egressId) : null) ?? [];
+        const otherSameId = sameId.filter((e) => e !== d.account);
+        if (otherSameId.length > 0) {
+          egressErrors.push(`shared egressId "${d.egress.egressId}" with ${otherSameId.join(', ')}`);
+        }
+
+        const sameEndpoint = (d.egress.endpoint ? byEndpoint.get(d.egress.endpoint) : null) ?? [];
+        const otherSameEndpoint = sameEndpoint.filter((e) => e !== d.account && !otherSameId.includes(e));
+        if (otherSameEndpoint.length > 0) {
+          egressErrors.push(`shared proxy endpoint ${d.egress.endpoint} with ${otherSameEndpoint.join(', ')}`);
+        }
+
+        const sameIp = (d.egress.expectedIp ? byExpectedIp.get(d.egress.expectedIp) : null) ?? [];
+        const otherSameIp = sameIp.filter((e) => e !== d.account && !otherSameId.includes(e));
+        if (otherSameIp.length > 0) {
+          egressErrors.push(`shared expectedIp ${d.egress.expectedIp} with ${otherSameIp.join(', ')}`);
+        }
+      }
+      ineligibleReasons.push(...egressErrors);
+    } else {
+      ineligibleReasons.push('disabled in pool config');
+    }
+
+    const independentEgress: IndependentEgressCheck = {
+      ok: egressErrors.length === 0,
+      reason: egressErrors.length > 0 ? egressErrors.join('; ') : null,
+      egressId: d.egress.egressId,
+      endpoint: d.egress.endpoint,
+      expectedIp: d.egress.expectedIp,
+    };
+
+    const eligible = d.enabled && Boolean(d.auth) && independentEgress.ok;
+    if (eligible) {
+      eligibleCount++;
+      totalCapacity += d.maxConcurrent;
+    } else if (d.enabled && ineligibleReasons.length > 0) {
+      warnings.push(`${d.account}: ineligible (${ineligibleReasons.join('; ')})`);
+    }
+
+    const leases = leaseScan.byAccount[d.account] ?? [];
+    const cd = cooldowns[d.account] ?? null;
+    const cooldownRemainingMs = cd && cd.until > nowMs ? cd.until - nowMs : 0;
+
+    accounts.push({
+      account: d.account,
+      enabled: d.enabled,
+      eligible,
+      ineligibleReasons,
+      egressId: d.egress.egressId,
+      endpoint: d.egress.endpoint,
+      expectedIp: d.egress.expectedIp,
+      independentEgress,
+      activeLeases: leases.length,
+      leases,
+      maxConcurrent: d.maxConcurrent,
+      cooldownUntil: cooldownRemainingMs > 0 ? cd!.until : null,
+      cooldownRemainingMs,
+      cooldownReason: cooldownRemainingMs > 0 ? cd!.reason : null,
+      lastUsedAt: usage[d.account] ?? 0,
+      active: Boolean(activeAccount && d.account === activeAccount),
+      hasRefreshToken: Boolean(d.auth?.hasRefreshToken),
+      expiresAt: Number(d.auth?.expiresAt || 0),
+    });
+  }
+
+  return {
+    mode: config.mode,
+    defaultMaxConcurrent: config.defaultMaxConcurrent,
+    activeAccount,
+    totalActiveLeases: leaseScan.total,
+    totalCapacity,
+    enabledCount,
+    eligibleCount,
+    reapedLeases: leaseScan.reaped,
+    accounts,
+    warnings,
+    evaluatedAt: nowMs,
+  };
+}
+
+export function selectPoolAccount(
+  root: string,
+  opts: SelectPoolAccountOptions = {},
+): { selected: PoolAccountStatus | null; status: PoolStatusSnapshot; reason: string | null } {
+  const status = evaluatePoolStatus(root, opts);
+  const excluded = new Set<string>(opts.excludeAccounts ? [...opts.excludeAccounts] : []);
+
+  const candidates = status.accounts.filter(
+    (a) =>
+      a.enabled &&
+      a.eligible &&
+      !excluded.has(a.account) &&
+      a.cooldownRemainingMs <= 0 &&
+      a.activeLeases < a.maxConcurrent,
+  );
+
+  if (candidates.length === 0) {
+    let reason = 'no eligible accounts available in pool';
+    if (status.eligibleCount === 0) {
+      reason =
+        status.warnings.length > 0
+          ? `no eligible accounts with independent egress (${status.warnings.join('; ')})`
+          : 'no eligible accounts configured with independent egress';
+    } else {
+      const remaining = status.accounts.filter((a) => a.enabled && a.eligible && !excluded.has(a.account));
+      if (remaining.length === 0) {
+        reason = 'all eligible pool accounts have been tried or excluded';
+      } else if (remaining.every((a) => a.cooldownRemainingMs > 0)) {
+        const soonest = Math.min(...remaining.map((a) => a.cooldownRemainingMs));
+        reason = `all eligible pool accounts are cooling down (next available in ${Math.ceil(soonest / 1000)}s)`;
+      } else {
+        reason = `all eligible pool accounts reached concurrency limit (${status.totalActiveLeases}/${status.totalCapacity})`;
+      }
+    }
+    return { selected: null, status, reason };
+  }
+
+  candidates.sort((a, b) => {
+    if (a.activeLeases !== b.activeLeases) return a.activeLeases - b.activeLeases;
+    if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+    return a.account.localeCompare(b.account);
+  });
+
+  return { selected: candidates[0], status, reason: null };
+}
+
+export function enablePoolMode(root: string, opts: ScanLeasesOptions = {}): PoolMutationResult {
+  const current = readPoolConfig(root);
+  const candidateConfig: AccountPoolConfig = {
+    ...current,
+    mode: 'pool',
+  };
+  const preview = evaluatePoolStatus(root, { ...opts, configOverride: candidateConfig });
+
+  if (preview.eligibleCount === 0) {
+    const detail =
+      preview.warnings.length > 0
+        ? preview.warnings.join('; ')
+        : 'no authenticated accounts with independent egress configured in guard.json';
+    return {
+      ok: false,
+      error: `Cannot enable pool mode: zero eligible accounts satisfy independent egress requirement (${detail})`,
+      warnings: preview.warnings,
+      status: evaluatePoolStatus(root, opts),
+    };
+  }
+
+  writePoolConfig(root, { mode: 'pool' });
+  const status = evaluatePoolStatus(root, opts);
+  return {
+    ok: true,
+    warnings: status.warnings,
+    status,
+  };
+}
+
+export function disablePoolMode(root: string, opts: ScanLeasesOptions = {}): { ok: true; status: PoolStatusSnapshot } {
+  writePoolConfig(root, { mode: 'single' });
+  return {
+    ok: true,
+    status: evaluatePoolStatus(root, opts),
+  };
+}
+
+export function setPoolAccountConfig(
+  root: string,
+  email: string,
+  opts: {
+    maxConcurrent?: number;
+    enabled?: boolean;
+  } & ScanLeasesOptions = {},
+): PoolMutationResult {
+  const target = String(email || '').trim();
+  if (!target) {
+    return {
+      ok: false,
+      error: 'Account email is required',
+      warnings: [],
+      status: evaluatePoolStatus(root, opts),
+    };
+  }
+
+  const current = readPoolConfig(root);
+  const existing = current.accounts[target];
+  const nextEnabled = opts.enabled !== undefined ? Boolean(opts.enabled) : existing ? existing.enabled : true;
+
+  let nextMax: number | undefined = existing?.maxConcurrent;
+  if (opts.maxConcurrent !== undefined) {
+    nextMax = parseStrictMaxConcurrent(opts.maxConcurrent);
+  } else if (nextMax === undefined) {
+    nextMax = current.defaultMaxConcurrent;
+  }
+
+  const auth = readGemAuth(root, target);
+  if (nextEnabled && !auth?.account) {
+    return {
+      ok: false,
+      error: `Account not found: ${target}`,
+      warnings: [],
+      status: evaluatePoolStatus(root, opts),
+    };
+  }
+
+  const candidateConfig: AccountPoolConfig = {
+    ...current,
+    accounts: {
+      ...current.accounts,
+      [target]: {
+        enabled: nextEnabled,
+        maxConcurrent: nextMax,
+      },
+    },
+  };
+
+  const preview = evaluatePoolStatus(root, { ...opts, configOverride: candidateConfig });
+  const targetStatus = preview.accounts.find((a) => a.account === target);
+
+  // Never silently admit an account that violates independent egress into the enabled pool.
+  if (nextEnabled && (!targetStatus || !targetStatus.eligible)) {
+    const reason =
+      targetStatus?.ineligibleReasons.join('; ') || 'independent egress validation failed';
+    return {
+      ok: false,
+      error: `Cannot enable ${target} in pool: ${reason}`,
+      warnings: preview.warnings,
+      account: targetStatus,
+      status: evaluatePoolStatus(root, opts),
+    };
+  }
+
+  writePoolConfig(root, { accounts: candidateConfig.accounts });
+  const finalStatus = evaluatePoolStatus(root, opts);
+  const finalAccount = finalStatus.accounts.find((a) => a.account === target);
+  return {
+    ok: true,
+    warnings: finalStatus.warnings,
+    account: finalAccount,
+    status: finalStatus,
+  };
+}
+
+/**
+ * Detect upstream Janus concurrency cap / 15-task limit / RESOURCE_EXHAUSTED / HTTP 429 errors
+ * eligible for first-turn automatic overflow + short cooldown.
+ */
+export function isJanusConcurrencyLimitError(err: unknown): boolean {
+  const msg =
+    err instanceof Error
+      ? err.message
+      : typeof err === 'string'
+        ? err
+        : err && typeof err === 'object' && 'message' in err
+          ? String((err as { message?: unknown }).message || '')
+          : String(err || '');
+  if (!msg) return false;
+  return (
+    /\bRESOURCE_EXHAUSTED\b/i.test(msg) ||
+    /\bgrpc[-_ ]?status\s*[:=]\s*8\b/i.test(msg) ||
+    /\b(?:http\s*)?429\b/i.test(msg) ||
+    /\btoo\s+many\s+requests\b/i.test(msg) ||
+    /\b(?:max(?:imum)?|exceed(?:ed)?|reached|hit|limit)\b.{0,40}\b(?:15|concurrent|active\s+tasks?)\b/i.test(msg) ||
+    /\b(?:concurrent|active\s+tasks?|parallel\s+tasks?)\b.{0,40}\b(?:limit|cap|exceeded|maximum|15|reached)\b/i.test(msg) ||
+    /\b15\s*(?:concurrent|active|simultaneous)?\s*(?:tasks?|sessions?|requests?)\b/i.test(msg) ||
+    /并发上限|并发限制|并发数超限|15\s*(?:个|条|项)?(?:任务|并发|会话)/i.test(msg) ||
+    /\brate[\s_-]*limit(?:ed|s)?\b/i.test(msg)
+  );
+}

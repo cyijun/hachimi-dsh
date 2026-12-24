@@ -138,6 +138,7 @@ describe('1. .ts / .mjs shim export consistency', () => {
     'gem-client',
     'gem-runner',
     'gem-proto',
+    'gem-pool',
   ];
 
   it('all extension and core .ts modules match their .mjs shim exports identically', async () => {

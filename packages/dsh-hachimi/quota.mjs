@@ -1,4 +1,5 @@
 import {
+  evaluatePoolStatus,
   gemQuotaOf,
   listGemAccounts,
   probeGemProfile,
@@ -87,7 +88,8 @@ export function formatAccountsMarkdown({
 } = {}) {
   const resolvedRoot = resolveHachimiRoot(root);
   const active = readActiveAccount(resolvedRoot);
-  const accounts = listGemAccounts(resolvedRoot);
+  const poolStatus = evaluatePoolStatus(resolvedRoot);
+  const accounts = poolStatus.accounts;
   const effective = resolveEffectiveGemAccount({
     explicitAccount: sessionAccount,
     root: resolvedRoot,
@@ -96,7 +98,9 @@ export function formatAccountsMarkdown({
 
   const lines = [
     '### Hachimi Accounts',
+    `- Pool mode: \`${poolStatus.mode}\` (default max concurrent: \`${poolStatus.defaultMaxConcurrent}\`, active leases: \`${poolStatus.totalActiveLeases}/${poolStatus.totalCapacity}\`)`,
     `- Active account: \`${active || 'none'}\``,
+    `- Session bound account: \`${sessionAccount || 'unbound'}\``,
     `- Effective session account: \`${effective || 'none'}\``,
   ];
 
@@ -109,11 +113,24 @@ export function formatAccountsMarkdown({
   lines.push('');
   for (const a of accounts) {
     const activeBadge = a.active ? ' **(active)**' : '';
+    const sessionBadge = sessionAccount && a.account === sessionAccount ? ' **(session)**' : '';
     const egressLabel = a.egressId || 'default';
+    const egressHealth = a.independentEgress.ok
+      ? 'ok'
+      : `ineligible: ${a.independentEgress.reason}`;
+    const cooldownLabel =
+      a.cooldownRemainingMs > 0 ? `${Math.ceil(a.cooldownRemainingMs / 1000)}s` : 'none';
     const expiryLabel = formatExpiryMs(a.expiresAt);
     lines.push(
-      `- \`${a.account}\`${activeBadge} — egress: \`${egressLabel}\`, expires: \`${expiryLabel}\`, refreshToken: \`${a.hasRefreshToken ? 'yes' : 'no'}\``,
+      `- \`${a.account}\`${activeBadge}${sessionBadge} — leases: \`${a.activeLeases}/${a.maxConcurrent}\`, egress: \`${egressLabel}\` (independent: \`${egressHealth}\`), enabled: \`${a.enabled ? 'yes' : 'no'}\`, cooldown: \`${cooldownLabel}\`, expires: \`${expiryLabel}\`, refreshToken: \`${a.hasRefreshToken ? 'yes' : 'no'}\``,
     );
+  }
+  if (poolStatus.warnings.length > 0) {
+    lines.push('');
+    lines.push('#### Pool Warnings');
+    for (const w of poolStatus.warnings) {
+      lines.push(`- ${w}`);
+    }
   }
   return lines.join('\n');
 }
