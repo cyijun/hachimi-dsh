@@ -140,4 +140,51 @@ describe('events.mjs: gem-runner events -> ACP session/update notifications', ()
     assert.equal(wsEnd[0].status, 'completed');
     assert.match(wsEnd[0].content[0].content.text, /\[WebSearch\] ACP spec/);
   });
+
+  it('maps raw status/narration and thinking events into deduplicated agent_thought_chunk updates with messageId', () => {
+    const mapper = createGemEventMapper();
+
+    // Generic spinner alone is filtered out
+    assert.deepEqual(mapper.mapEvent({ type: 'status', text: 'Running command', toolLabel: 'Running command' }), []);
+
+    // Structured status produces agent_thought_chunk with non-empty messageId
+    const s1 = mapper.mapEvent({
+      type: 'status',
+      title: 'Workspace Check',
+      subtitle: 'Inspecting repository files',
+      narration: 'Reading configuration files',
+      goalStepText: 'Inspect config',
+      goalStepStatus: 1,
+      stepTitle: 'Opening package.json',
+      text: 'Reading configuration files',
+      toolLabel: 'Viewing file',
+    });
+    assert.equal(s1.length, 1);
+    assert.equal(s1[0].sessionUpdate, 'agent_thought_chunk');
+    assert.ok(typeof s1[0].messageId === 'string' && s1[0].messageId.length > 0);
+    assert.match(s1[0].content.text, /Workspace Check — Inspecting repository files/);
+    assert.match(s1[0].content.text, /Reading configuration files/);
+
+    // Duplicate status is deduplicated
+    assert.deepEqual(
+      mapper.mapEvent({
+        type: 'status',
+        narration: 'Reading configuration files',
+        goalStepText: 'Inspect config',
+        stepTitle: 'Opening package.json',
+      }),
+      [],
+    );
+
+    // Tool call resets thought messageId boundary so post-tool thinking gets a new messageId
+    const tool = mapper.mapEvent({ type: 'tool_start', callId: 'c1', name: 'view_file', args: { AbsolutePath: '/tmp/x' } });
+    assert.equal(tool[0].sessionUpdate, 'tool_call');
+
+    const postThink = mapper.mapEvent({ type: 'thinking', delta: 'Recovered post-tool thought' });
+    assert.equal(postThink.length, 1);
+    assert.equal(postThink[0].sessionUpdate, 'agent_thought_chunk');
+    assert.ok(typeof postThink[0].messageId === 'string' && postThink[0].messageId.length > 0);
+    assert.notEqual(postThink[0].messageId, s1[0].messageId);
+    assert.equal(postThink[0].content.text, 'Recovered post-tool thought');
+  });
 });

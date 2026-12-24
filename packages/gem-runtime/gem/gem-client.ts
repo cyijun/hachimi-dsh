@@ -241,6 +241,7 @@ export interface ModelResponseParsed {
 
 export interface StatusUpdateParsed {
   text: string;
+  stepTitle: string;
   toolLabel: string;
   toolProvider: string;
   toolAction: string;
@@ -257,12 +258,25 @@ export interface StatusUpdateParsed {
   tpState: number;
 }
 
+export interface GemStatusEvent {
+  type: 'status';
+  text: string;
+  toolLabel: string;
+  narration?: string;
+  goalStepText?: string;
+  goalStepStatus?: number;
+  stepTitle?: string;
+  stepStatus?: number;
+  title?: string;
+  subtitle?: string;
+}
+
 export type GemTurnEvent =
   | LocalToolEvent
   | { type: 'conversation_id'; conversationId: string; requestId: string; responseId: string }
   | { type: 'web_search_start'; callId: string; query: string }
   | { type: 'web_search_end'; callId: string; query: string; summary: string }
-  | { type: 'status'; text: string; toolLabel: string }
+  | GemStatusEvent
   | { type: 'tool_consent'; consents: ToolConsentItem[]; text: string }
   | { type: 'thinking'; delta: string; full: string; header: string }
   | { type: 'text_delta'; delta: string; full: string }
@@ -299,6 +313,8 @@ export interface GemTurnOptions {
   toolEnv?: Record<string, string> | null;
   beforeToolExecute?: BeforeToolExecuteHook | null;
   timeoutMs?: number;
+  proactiveRolloverMs?: number;
+  reconnectPollIntervalMs?: number;
 }
 
 export interface GemTurnResult {
@@ -1831,12 +1847,225 @@ export function cleanSearchHint(raw: unknown): string {
   return s.slice(0, 100);
 }
 
+const TRIVIAL_STATUS_SPINNER_RE = /^(?:running\s+command|viewing\s+file|reading\s+file|editing\s+file|writing\s+file|searching\s+files|searching\s+the\s+web|google\s*search|thinking|working|syncing|loading)\.?$/i;
+
+function normalizeStatusKey(raw: unknown): string {
+  return String(raw || '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase()
+    .replace(/[.。]+$/, '');
+}
+
+function cleanStatusPiece(raw: unknown): string {
+  return String(raw || '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+export interface StatusThoughtFormatter {
+  format(ev: {
+    text?: unknown;
+    toolLabel?: unknown;
+    narration?: unknown;
+    goalStepText?: unknown;
+    goalStepStatus?: unknown;
+    stepTitle?: unknown;
+    stepStatus?: unknown;
+    title?: unknown;
+    subtitle?: unknown;
+  }): string;
+  onMessageBoundary(): void;
+}
+
+/**
+ * Stateful per-turn formatter & deduplicator converting Janus `status` events
+ * (remy_processing_state narration, goal steps, titles, subtitles, step titles)
+ * into clean, concise incremental thinking deltas suitable for ACP `agent_thought_chunk`.
+ */
+export function createStatusThoughtFormatter(): StatusThoughtFormatter {
+  const seen = new Set<string>();
+  let lastNarrationRaw = '';
+  let hasContentInCurrentBlock = false;
+
+  const remember = (s: string): void => {
+    const k = normalizeStatusKey(s);
+    if (!k) return;
+    seen.add(k);
+    if (seen.size > 400) {
+      const oldest = seen.values().next().value;
+      if (oldest !== undefined) seen.delete(oldest);
+    }
+  };
+
+  const isNovel = (s: string): boolean => {
+    const k = normalizeStatusKey(s);
+    if (!k) return false;
+    if (TRIVIAL_STATUS_SPINNER_RE.test(k)) return false;
+    return !seen.has(k);
+  };
+
+  return {
+    onMessageBoundary() {
+      hasContentInCurrentBlock = false;
+      lastNarrationRaw = '';
+    },
+    format(ev) {
+      if (!ev || typeof ev !== 'object') return '';
+      const narration = cleanStatusPiece(ev.narration);
+      const title = cleanStatusPiece(ev.title);
+      const subtitle = cleanStatusPiece(ev.subtitle);
+      const goalStepText = cleanStatusPiece(ev.goalStepText);
+      const goalStepStatus = Number(ev.goalStepStatus || 0);
+      const stepTitle = cleanStatusPiece(ev.stepTitle);
+      const fallbackText = cleanStatusPiece(ev.text);
+
+      // Handle incremental prefix-extended narration without inserting extra newlines
+      if (narration && lastNarrationRaw && narration.startsWith(lastNarrationRaw) && narration.length > lastNarrationRaw.length) {
+        const suffix = narration.slice(lastNarrationRaw.length);
+        lastNarrationRaw = narration;
+        remember(narration);
+        hasContentInCurrentBlock = true;
+        return suffix;
+      }
+
+      const lines: string[] = [];
+
+      // 1. High-level task title / subtitle (combine concisely when both are new)
+      const novelTitle = title && isNovel(title);
+      const novelSubtitle = subtitle && isNovel(subtitle);
+      if (novelTitle && novelSubtitle && normalizeStatusKey(title) !== normalizeStatusKey(subtitle)) {
+        lines.push(`${title} — ${subtitle}`);
+        remember(title);
+        remember(subtitle);
+      } else {
+        if (novelTitle) {
+          lines.push(title);
+          remember(title);
+        }
+        if (novelSubtitle) {
+          lines.push(subtitle);
+          remember(subtitle);
+        }
+      }
+
+      // 2. Narration (highest-signal agentic reasoning between tool calls)
+      if (narration) {
+        if (isNovel(narration)) {
+          lines.push(narration);
+          remember(narration);
+        }
+        lastNarrationRaw = narration;
+      }
+
+      // 3. Goal step progress (avoid repeating completed step if subtitle/narration already summarized it)
+      if (goalStepText && isNovel(goalStepText)) {
+        if (goalStepStatus !== 2 || lines.length === 0) {
+          lines.push(goalStepText);
+        }
+        remember(goalStepText);
+      }
+
+      // 4. Active tool step title (preserve alongside narration/goalStepText when distinct)
+      if (stepTitle && isNovel(stepTitle)) {
+        lines.push(stepTitle);
+        remember(stepTitle);
+      }
+
+      // 5. Fallback text when structured fields were absent
+      if (lines.length === 0 && fallbackText && isNovel(fallbackText)) {
+        lines.push(fallbackText);
+        remember(fallbackText);
+      }
+
+      if (lines.length === 0) return '';
+      const chunk = lines.join('\n');
+      const prefix = hasContentInCurrentBlock ? '\n' : '';
+      hasContentInCurrentBlock = true;
+      return `${prefix}${chunk}`;
+    },
+  };
+}
+
+/**
+ * Construct `ProcessQueryInitialRequest` (field 1000 of `ProcessQueryRequest`).
+ * Exported for unit testing and protocol parity verification.
+ */
+export function buildProcessQueryInitReq({
+  reqMeta,
+  turnToken,
+  clientGenReq,
+  reconnectAttempt = 0,
+  contBuf = null,
+  routingBuf = null,
+}: {
+  reqMeta: Buffer;
+  turnToken: string;
+  clientGenReq: Buffer;
+  reconnectAttempt?: number;
+  contBuf?: Buffer | null;
+  routingBuf?: Buffer | null;
+}): Buffer {
+  return encodeMessage([
+    fieldMessage(1, reqMeta),
+    fieldMessage(2, [fieldString(1, turnToken)]),
+    reconnectAttempt > 0 && contBuf ? fieldMessage(6, contBuf) : null,
+    fieldVarint(7, 1), // enable_long_running_agency = true
+    fieldVarint(8, reconnectAttempt > 0 ? 2 : 1), // 1=NEW_REQUEST, 2=RECONNECT_TO_EXISTING_TURN
+    reconnectAttempt > 0 ? fieldVarint(9, reconnectAttempt) : null,
+    reconnectAttempt > 0 && routingBuf ? fieldMessage(11, routingBuf) : null,
+    fieldMessage(1001, [fieldMessage(1, clientGenReq)]), // ClientGenerateFeature
+    fieldMessage(1004, Buffer.alloc(0)), // PrefetchInputFeature
+    fieldMessage(1009, Buffer.alloc(0)), // RobinOpExecutionFeature
+    fieldMessage(1010, Buffer.alloc(0)), // HalfCloseFeature
+    fieldMessage(1013, Buffer.alloc(0)), // ClientToolsFeature
+  ]);
+}
+
+export interface ProcessQueryReconnectClassification {
+  reconnectStatus: number; // 0=unspecified, 1=reconnected, 2=session_not_found, 3=not_eligible
+  errorKind: 'none' | 'already_completed' | 'session_not_found' | 'prefetch_mismatch';
+}
+
+/**
+ * Decode `reconnect_status` from `ProcessQueryInitialResponse` (`ext1000` field 2) and classify
+ * server gRPC 9 ResQue / Live reconnect error messages observed on `attempt>=1`.
+ */
+export function parseProcessQueryReconnectStatus(
+  ext1000Buf: Buffer | Uint8Array | null | undefined,
+  grpcStatus: number | null = null,
+  grpcMessage = '',
+): ProcessQueryReconnectClassification {
+  let reconnectStatus = 0;
+  if (ext1000Buf && ext1000Buf.length > 0) {
+    try {
+      reconnectStatus = getVarint(decodeFields(ext1000Buf), 2, 0);
+    } catch {}
+  }
+  const msg = String(grpcMessage || '');
+  if (reconnectStatus === 3 || (grpcStatus === 9 && /already completed/i.test(msg))) {
+    return { reconnectStatus: reconnectStatus || 3, errorKind: 'already_completed' };
+  }
+  if (grpcStatus === 9 && /unknown prefetchId/i.test(msg)) {
+    return { reconnectStatus, errorKind: 'prefetch_mismatch' };
+  }
+  if (
+    reconnectStatus === 2 ||
+    (grpcStatus === 9 && /(?:unknown turn uuid|no session found|RECONNECT_SESSION_UNKNOWN)/i.test(msg))
+  ) {
+    return { reconnectStatus: reconnectStatus || 2, errorKind: 'session_not_found' };
+  }
+  return { reconnectStatus, errorKind: 'none' };
+}
+
 /** Extract structured status/step/tool-invocation info from StatusUpdateResponse (field 6 of ClientGenerateResponse). */
 export function parseStatusUpdateBuf(buf: Buffer | Uint8Array): StatusUpdateParsed | null {
   try {
     const f = decodeFields(buf);
     const out: StatusUpdateParsed = {
       text: '',
+      stepTitle: '',
       toolLabel: '',
       toolProvider: '',
       toolAction: '',
@@ -1863,15 +2092,21 @@ export function parseStatusUpdateBuf(buf: Buffer | Uint8Array): StatusUpdatePars
     const f13 = getBytes(f, 13); // remy_processing_state
     if (f13) {
       const s = decodeFields(f13);
-      out.narration = getString(s, 4);
-      out.title = getString(s, 9);
-      out.subtitle = getString(s, 10);
+      out.narration = getString(s, 4).trim();
+      if (!out.narration) {
+        const f6 = getBytes(s, 6);
+        if (f6) {
+          try { out.narration = getString(decodeFields(f6), 1).trim(); } catch {}
+        }
+      }
+      out.title = getString(s, 9).trim();
+      out.subtitle = getString(s, 10).trim();
       const step1 = getBytes(s, 1); // active step tool invocation (contains unique callId in f10!)
       if (step1) {
         const sf = decodeFields(step1);
-        const stepTitle = getString(sf, 1);
+        out.stepTitle = getString(sf, 1).trim();
         out.stepStatus = getVarint(sf, 4, 0); // 1=IN_PROGRESS, 2=COMPLETED
-        out.toolLabel = getString(sf, 5);
+        out.toolLabel = getString(sf, 5).trim();
         out.stepId = getString(sf, 9);
         out.callId = getString(sf, 10);
         const f8 = getBytes(sf, 8);
@@ -1883,19 +2118,27 @@ export function parseStatusUpdateBuf(buf: Buffer | Uint8Array): StatusUpdatePars
             out.toolAction = getString(tf, 2);
           }
         }
-        out.text = stepTitle || out.subtitle || out.title || out.toolLabel;
-      } else {
-        out.text = out.narration || out.subtitle || out.title;
       }
       const step3 = getBytes(s, 3); // goal step progress
       if (step3) {
         const gs = decodeFields(step3);
         out.goalStepStatus = getVarint(gs, 2, 0); // 1=IN_PROGRESS, 2=COMPLETED
-        out.goalStepText = getString(gs, 3);
+        out.goalStepText = getString(gs, 3).trim();
       }
+      // Preserve narration & goalStepText even when step1 is present (never discard narration/goalStepText!)
+      out.text = out.narration || out.stepTitle || out.goalStepText || out.subtitle || out.title || out.toolLabel;
     }
     if (!out.text && out.tpText) out.text = out.tpText;
-    const hasSignal = !!(out.text || out.callId || out.tpProvider || out.narration || out.goalStepText);
+    const hasSignal = !!(
+      out.text ||
+      out.stepTitle ||
+      out.callId ||
+      out.tpProvider ||
+      out.narration ||
+      out.goalStepText ||
+      out.title ||
+      out.subtitle
+    );
     return hasSignal ? out : null;
   } catch {
     return null;
@@ -1940,6 +2183,44 @@ async function abortGeneration(
   });
 }
 
+export interface DecodedConversationTurn {
+  text: string;
+  thoughts: string;
+  thoughtHeader: string;
+  responseId: string;
+  completeness: number;
+  toolConsents: ToolConsentItem[];
+  generatedImages: GeneratedImageItem[];
+  immersiveArtifacts: ImmersiveArtifactItem[];
+}
+
+/** Decode a raw `RobinService/GetConversationTurn` protobuf response into a structured turn snapshot. */
+export function decodeConversationTurnResponse(payload: Buffer | Uint8Array | null | undefined): DecodedConversationTurn | null {
+  if (!payload?.length) return null;
+  const top = decodeFields(payload);
+  const turnBuf = getBytes(top, 1);
+  if (!turnBuf) return null;
+  const turn = decodeFields(turnBuf);
+  const respBuf = getBytes(turn, 4);
+  if (!respBuf) return null;
+  const resp = decodeFields(respBuf);
+  const mrBuf = getBytes(resp, 1);
+  if (!mrBuf) return null;
+  const mr = parseModelResponseBuf(mrBuf);
+  const mrFields = decodeFields(mrBuf);
+  const mdText = stripJanusSpanTags(mr.text || getString(mrFields, 4) || '', { streaming: false });
+  return {
+    text: mdText,
+    thoughts: mr.thoughts || '',
+    thoughtHeader: mr.thoughtHeader || '',
+    responseId: mr.responseId || getString(mrFields, 1) || '',
+    completeness: mr.completeness || 0,
+    toolConsents: mr.toolConsents || [],
+    generatedImages: mr.generatedImages || [],
+    immersiveArtifacts: mr.immersiveArtifacts || [],
+  };
+}
+
 /** Fetch a saved turn's final ModelResponse via official RobinService/GetConversationTurn (ResQue final-text recovery). */
 async function fetchConversationTurnText(
   h2: ManagedHttp2Session,
@@ -1954,15 +2235,7 @@ async function fetchConversationTurnText(
     accessToken: string;
     reqMeta: Buffer;
   },
-): Promise<{
-  text: string;
-  thoughts: string;
-  responseId: string;
-  completeness: number;
-  toolConsents: ToolConsentItem[];
-  generatedImages: GeneratedImageItem[];
-  immersiveArtifacts: ImmersiveArtifactItem[];
-} | null> {
+): Promise<DecodedConversationTurn | null> {
   if (!conversationId || !requestId) return null;
   // Verified via ROBINClientGetConversationTurnRequest GPBDescriptor:
   //   1=conversationId, 2=requestId, 4=rendererPreferences{1=generateMessageTree}, 6=metadata(ROBINRequestMetadata)
@@ -1979,27 +2252,7 @@ async function fetchConversationTurnText(
     timeoutMs: 12000,
   });
   if (r.grpcStatus !== 0 || !r.payload?.length) return null;
-  const top = decodeFields(r.payload);
-  const turnBuf = getBytes(top, 1);
-  if (!turnBuf) return null;
-  const turn = decodeFields(turnBuf);
-  const respBuf = getBytes(turn, 4);
-  if (!respBuf) return null;
-  const resp = decodeFields(respBuf);
-  const mrBuf = getBytes(resp, 1);
-  if (!mrBuf) return null;
-  const mr = parseModelResponseBuf(mrBuf);
-  const mrFields = decodeFields(mrBuf);
-  const mdText = stripJanusSpanTags(mr.text || getString(mrFields, 4) || '', { streaming: false });
-  return {
-    text: mdText,
-    thoughts: mr.thoughts || '',
-    responseId: mr.responseId || getString(mrFields, 1) || '',
-    completeness: mr.completeness || 0,
-    toolConsents: mr.toolConsents || [],
-    generatedImages: mr.generatedImages || [],
-    immersiveArtifacts: mr.immersiveArtifacts || [],
-  };
+  return decodeConversationTurnResponse(r.payload);
 }
 
 /**
@@ -2039,6 +2292,8 @@ export async function runGemTurn({
   toolEnv = null,
   beforeToolExecute = null,
   timeoutMs = 180 * 60 * 1000,
+  proactiveRolloverMs = 0,
+  reconnectPollIntervalMs = 8000,
 }: GemTurnOptions): Promise<GemTurnResult> {
   if (signal?.aborted) throw new Error('aborted');
   const workDir = resolve(cwd || process.cwd());
@@ -2260,20 +2515,15 @@ export async function runGemTurn({
         reconnectAttempt?: number;
         contBuf?: Buffer | null;
         routingBuf?: Buffer | null;
-      } = {}): Buffer => encodeMessage([
-        fieldMessage(1, reqMeta),
-        fieldMessage(2, [fieldString(1, turnToken)]),
-        reconnectAttempt > 0 && contBuf ? fieldMessage(6, contBuf) : null,
-        fieldVarint(7, 1), // enable_long_running_agency = true
-        fieldVarint(8, reconnectAttempt > 0 ? 2 : 1), // 1=NEW_REQUEST, 2=RECONNECT_TO_EXISTING_TURN
-        reconnectAttempt > 0 ? fieldVarint(9, reconnectAttempt) : null,
-        reconnectAttempt > 0 && routingBuf ? fieldMessage(11, routingBuf) : null,
-        fieldMessage(1001, [fieldMessage(1, clientGenReq)]), // ClientGenerateFeature
-        fieldMessage(1004, Buffer.alloc(0)), // PrefetchInputFeature
-        fieldMessage(1009, Buffer.alloc(0)), // RobinOpExecutionFeature
-        fieldMessage(1010, Buffer.alloc(0)), // HalfCloseFeature
-        fieldMessage(1013, Buffer.alloc(0)), // ClientToolsFeature
-      ]);
+      } = {}): Buffer =>
+        buildProcessQueryInitReq({
+          reqMeta,
+          turnToken,
+          clientGenReq,
+          reconnectAttempt,
+          contBuf,
+          routingBuf,
+        });
 
       let activeConvId = conversationId || '';
       let activeReqId = '';
@@ -2282,8 +2532,16 @@ export async function runGemTurn({
       let lastText = '';
       let rawLastText = '';
       let lastThoughts = '';
-      let lastStatus = '';
+      let lastStatusSig = '';
       let latestSearchHint = '';
+      const emitThoughtsIfChanged = (incomingThoughts: string, incomingHeader = ''): void => {
+        if (!incomingThoughts || incomingThoughts === lastThoughts) return;
+        const delta = incomingThoughts.startsWith(lastThoughts)
+          ? incomingThoughts.slice(lastThoughts.length)
+          : incomingThoughts;
+        lastThoughts = incomingThoughts;
+        if (delta) onEvent?.({ type: 'thinking', delta, full: incomingThoughts, header: incomingHeader });
+      };
       let activeServerSearch: { callId: string; query: string } | null = null;
       let wsFallbackSeq = 0;
       const seenServerSearchCalls = new Set<string>();
@@ -2655,11 +2913,18 @@ export async function runGemTurn({
       activeTransport.lastTurnAborted = false;
       if (isLocalTask && activeConvId && !deferErtPostAbort) connectErt(activeConvId);
 
-      // 4. ProcessQuery bidi stream loop with official Gemini.app ResQue stream rollover!
-      // Google enforces a ~3-min RPC deadline per ProcessQuery stream; for long-running Tasks,
-      // Gemini.app keeps ExecuteRemoteTools alive and rolls over to a fresh ProcessQuery stream
-      // using RECONNECT_TO_EXISTING_TURN (field 8 = 2) with the same turnToken + cont + routing.
-      const PROACTIVE_ROLLOVER_MS = 145 * 1000;
+      // 4. ProcessQuery bidi stream loop with official Gemini.app ResQue stream rollover + active GetConversationTurn fallback!
+      // On attempt=0, avoid prematurely cancelling a healthy streaming ProcessQuery at 145s (Google closes cleanly via
+      // end_of_data or its own ~180-240s deadline); on attempt>=1, pair RECONNECT_TO_EXISTING_TURN with an active
+      // GetConversationTurn poller whenever no ext1003 frames arrive so long turns never stall for 145s silently.
+      const envRolloverMs = Number(process.env.HACHIMI_PQ_ROLLOVER_MS || 0);
+      const explicitRolloverMs =
+        Number.isFinite(proactiveRolloverMs) && proactiveRolloverMs > 0
+          ? proactiveRolloverMs
+          : (Number.isFinite(envRolloverMs) && envRolloverMs > 0 ? envRolloverMs : 0);
+      const ATTEMPT0_PROACTIVE_ROLLOVER_MS = explicitRolloverMs || 285 * 1000;
+      const RECONNECT_PROACTIVE_ROLLOVER_MS = explicitRolloverMs || 60 * 1000;
+      const effectivePollIntervalMs = Math.max(1000, Number(reconnectPollIntervalMs) || 8000);
       const MAX_ROLLOVERS = 80;
       const MAX_PQ_AUTH_REFRESHES = 2;
       const MAX_PQ_INTERNAL_RETRIES = 3;
@@ -2668,6 +2933,59 @@ export async function runGemTurn({
       let pqInternalRetries = 0;
       let pqSessionNotFoundRetries = 0;
       const turnDeadlineAt = Date.now() + timeoutMs;
+
+      const applyRecoveredTurnSnapshot = (
+        snap: {
+          text: string;
+          thoughts: string;
+          thoughtHeader: string;
+          responseId: string;
+          completeness: number;
+          toolConsents: ToolConsentItem[];
+          generatedImages: GeneratedImageItem[];
+          immersiveArtifacts: ImmersiveArtifactItem[];
+        } | null,
+      ): { textGrew: boolean; complete: boolean } => {
+        if (!snap) return { textGrew: false, complete: false };
+        if (snap.toolConsents?.length) lastToolConsents = snap.toolConsents;
+        if (snap.generatedImages?.length) mergeGeneratedImages(snap.generatedImages);
+        if (snap.immersiveArtifacts?.length) mergeImmersiveArtifacts(snap.immersiveArtifacts);
+        if (snap.thoughts) emitThoughtsIfChanged(snap.thoughts, snap.thoughtHeader || '');
+        if (snap.responseId && snap.responseId !== activeRespId) {
+          activeRespId = snap.responseId;
+          notifyConvIds();
+        }
+        let textGrew = false;
+        if (snap.text && snap.text.length > rawLastText.length) {
+          textGrew = true;
+          rawLastText = snap.text;
+          const cardOnly = ACTION_CARD_URL_ONLY_RE.exec(snap.text);
+          if (cardOnly) {
+            lastActionCardUrl = cardOnly[1];
+            lastText = snap.text;
+          } else {
+            lastActionCardUrl = '';
+            const cleanSnap = trimTextBeforePendingPlaceholder(snap.text);
+            const prev = lastText;
+            if (!lastToolConsents.length && cleanSnap && cleanSnap !== prev) {
+              lastText = cleanSnap;
+              if (cleanSnap.startsWith(prev)) {
+                const delta = cleanSnap.slice(prev.length);
+                if (delta) onEvent?.({ type: 'text_delta', delta, full: cleanSnap });
+              } else {
+                onEvent?.({ type: 'text_replace', full: cleanSnap });
+              }
+            }
+          }
+        }
+        if (snap.completeness === 2) {
+          lastCompleteness = 2;
+          sawEndOfData = true;
+          ertSessionComplete = true;
+          return { textGrew, complete: true };
+        }
+        return { textGrew, complete: false };
+      };
 
       let settleAbort: (() => void) | null = null;
       const onAbort = (): void => {
@@ -2715,12 +3033,22 @@ export async function runGemTurn({
         let rollingOver = false;
         let reconnectStatus = 0; // 1=SESSION_RECONNECTED, 2=SESSION_NOT_FOUND, 3=NOT_ELIGIBLE
         let streamMsgs = 0;
+        let streamExt1003Data = 0;
         let rolloverTimer: ReturnType<typeof setTimeout> | null = null;
+        let pollTimer: ReturnType<typeof setTimeout> | null = null;
+        let pollInFlight = false;
+        const stopPoller = (): void => {
+          if (pollTimer) {
+            clearTimeout(pollTimer);
+            pollTimer = null;
+          }
+        };
         const finishStream = (val: StreamStepResult | Error, isErr = false): void => {
           if (settled) return;
           settled = true;
           clearTimeout(turnTimer);
           if (rolloverTimer) clearTimeout(rolloverTimer);
+          stopPoller();
           if (notifyErtDone === onErtDone) notifyErtDone = null;
           if (isErr) rejectStream(val);
           else resolveStream(val as StreamStepResult);
@@ -2738,7 +3066,44 @@ export async function runGemTurn({
           finishStream(new Error(`gem turn timed out after ${timeoutMs}ms`), true);
         }, remMs);
 
-        // Proactive rollover before Google's ~180-200s ProcessQuery stream deadline (matching Gemini.app performProactiveRollover)
+        // Active GetConversationTurn progress poller during attempt>=1 silent reconnect windows:
+        // streams partial text/thoughts and finishes promptly on completeness===2 without waiting for rollover timeout.
+        const scheduleReconnectPoll = (): void => {
+          if (settled || reconnectAttempt <= 0 || streamExt1003Data > 0 || sawEndOfData || signal?.aborted) return;
+          stopPoller();
+          pollTimer = setTimeout(async () => {
+            pollTimer = null;
+            if (settled || streamExt1003Data > 0 || sawEndOfData || signal?.aborted || pollInFlight) return;
+            if (!activeConvId || !activeReqId || !h2?.isUsable?.()) {
+              scheduleReconnectPoll();
+              return;
+            }
+            pollInFlight = true;
+            try {
+              const snap = await fetchConversationTurnText(h2, {
+                conversationId: activeConvId,
+                requestId: activeReqId,
+                accessToken,
+                reqMeta,
+              });
+              if (settled || signal?.aborted) return;
+              const applied = applyRecoveredTurnSnapshot(snap);
+              if (applied.complete) {
+                gemStreamLog(account, activeConvId, `pq_reconnect_poll_complete attempt=${reconnectAttempt} textLen=${rawLastText.length} thoughtsLen=${lastThoughts.length}`);
+                try { curPq.cancel(); } catch {}
+                finishStream({ outcome: 'done', reason: 'reconnect-poll-complete', msgs: streamMsgs, rs: reconnectStatus, grpc: 0 });
+                return;
+              }
+            } catch {} finally {
+              pollInFlight = false;
+            }
+            scheduleReconnectPoll();
+          }, effectivePollIntervalMs);
+          pollTimer.unref?.();
+        };
+        if (reconnectAttempt > 0) scheduleReconnectPoll();
+
+        // Proactive rollover watchdog: keep attempt=0 alive through active streaming; roll over attempt>=1 on shorter cadence.
         let textDeferredOnce = false;
         const triggerProactiveRollover = (): void => {
           if (settled || signal?.aborted || sawEndOfData || lastCompleteness === 2 || ertSessionComplete) return;
@@ -2754,7 +3119,11 @@ export async function runGemTurn({
           try { curPq.cancel(); } catch {}
           finishStream({ outcome: 'rollover', reason: 'proactive-deadline', msgs: streamMsgs, rs: reconnectStatus });
         };
-        rolloverTimer = setTimeout(triggerProactiveRollover, Math.min(PROACTIVE_ROLLOVER_MS, Math.max(30000, remMs - 5000)));
+        const baseRolloverMs = reconnectAttempt === 0 ? ATTEMPT0_PROACTIVE_ROLLOVER_MS : RECONNECT_PROACTIVE_ROLLOVER_MS;
+        const effectiveRolloverDelay = explicitRolloverMs > 0
+          ? Math.min(explicitRolloverMs, Math.max(1000, remMs - 1000))
+          : Math.min(baseRolloverMs, Math.max(30000, remMs - 5000));
+        rolloverTimer = setTimeout(triggerProactiveRollover, effectiveRolloverDelay);
         rolloverTimer.unref?.();
 
         curPq.onMessage((buf) => {
@@ -2768,7 +3137,7 @@ export async function runGemTurn({
             }
             const ext1000 = getBytes(top, 1000);
             if (ext1000) {
-              const rs = getVarint(decodeFields(ext1000), 2, 0);
+              const { reconnectStatus: rs } = parseProcessQueryReconnectStatus(ext1000);
               if (rs) reconnectStatus = rs;
               if (rs === 1) {
                 pqSessionNotFoundRetries = 0;
@@ -2819,6 +3188,8 @@ export async function runGemTurn({
               const sFields = decodeFields(ext1003);
               const dataBuf = getBytes(sFields, 1);
               if (dataBuf) {
+                streamExt1003Data++;
+                stopPoller();
                 const cgr = decodeFields(dataBuf);
                 const idBuf = getBytes(cgr, 2);
                 if (idBuf) {
@@ -2863,7 +3234,7 @@ export async function runGemTurn({
                       } else if (callKey && !seenServerSearchCalls.has(callKey)) {
                         closeActiveServerSearch();
                         seenServerSearchCalls.add(callKey);
-                        const q = cleanSearchHint(st.text) || latestSearchHint;
+                        const q = cleanSearchHint(st.stepTitle || st.text) || latestSearchHint;
                         latestSearchHint = '';
                         activeServerSearch = { callId: callKey, query: q };
                         onEvent?.({ type: 'web_search_start', callId: callKey, query: q });
@@ -2880,9 +3251,29 @@ export async function runGemTurn({
                       }
                     }
 
-                    if (st.text && st.text !== lastStatus) {
-                      lastStatus = st.text;
-                      onEvent?.({ type: 'status', text: st.text, toolLabel: st.toolLabel || '' });
+                    const statusSig = JSON.stringify([
+                      st.narration,
+                      st.goalStepText,
+                      st.goalStepStatus,
+                      st.stepTitle,
+                      st.stepStatus,
+                      st.title,
+                      st.subtitle,
+                      st.text,
+                      st.toolLabel,
+                    ]);
+                    if ((st.text || st.narration || st.goalStepText || st.stepTitle || st.title || st.subtitle) && statusSig !== lastStatusSig) {
+                      lastStatusSig = statusSig;
+                      onEvent?.({
+                        type: 'status',
+                        text: st.text,
+                        toolLabel: st.toolLabel || '',
+                        ...(st.narration ? { narration: st.narration } : {}),
+                        ...(st.goalStepText ? { goalStepText: st.goalStepText, goalStepStatus: st.goalStepStatus } : {}),
+                        ...(st.stepTitle ? { stepTitle: st.stepTitle, stepStatus: st.stepStatus } : {}),
+                        ...(st.title ? { title: st.title } : {}),
+                        ...(st.subtitle ? { subtitle: st.subtitle } : {}),
+                      });
                     }
                   }
                 }
@@ -2902,10 +3293,8 @@ export async function runGemTurn({
                   }
                   if (mr.generatedImages?.length) mergeGeneratedImages(mr.generatedImages);
                   if (mr.immersiveArtifacts?.length) mergeImmersiveArtifacts(mr.immersiveArtifacts);
-                  if (mr.thoughts && mr.thoughts !== lastThoughts) {
-                    const delta = mr.thoughts.startsWith(lastThoughts) ? mr.thoughts.slice(lastThoughts.length) : mr.thoughts;
-                    lastThoughts = mr.thoughts;
-                    if (delta) onEvent?.({ type: 'thinking', delta, full: mr.thoughts, header: mr.thoughtHeader || '' });
+                  if (mr.thoughts) {
+                    emitThoughtsIfChanged(mr.thoughts, mr.thoughtHeader || '');
                   }
                   if (mr.text && mr.text !== rawLastText) {
                     closeActiveServerSearch();
@@ -2963,17 +3352,19 @@ export async function runGemTurn({
           }
           if (signal?.aborted) return finishStream(new Error('aborted'), true);
           const msg = String(info.grpcMessage || '');
-          // Turn already completed between rollover streams -> done cleanly!
-          if (reconnectAttempt > 0 && (reconnectStatus === 3 || (info.grpcStatus === 9 && /already completed/i.test(msg)))) {
-            return finishStream({ outcome: 'done', reason: `already-completed(rs=${reconnectStatus},grpc=${info.grpcStatus})`, msgs: streamMsgs, rs: reconnectStatus, grpc: info.grpcStatus });
+          const endReconn = parseProcessQueryReconnectStatus(null, info.grpcStatus, msg);
+          const effRs = reconnectStatus || endReconn.reconnectStatus;
+          // Turn already completed or non-Remy prefetch mismatch on reconnect -> recover cleanly via GetConversationTurn!
+          if (reconnectAttempt > 0 && (effRs === 3 || endReconn.errorKind === 'already_completed' || endReconn.errorKind === 'prefetch_mismatch')) {
+            return finishStream({ outcome: 'done', reason: `${endReconn.errorKind === 'prefetch_mismatch' ? 'prefetch-mismatch-recover' : 'already-completed'}(rs=${effRs},grpc=${info.grpcStatus})`, msgs: streamMsgs, rs: effRs, grpc: info.grpcStatus });
           }
           // Server says session not found yet (retryable during failover/rollover, capped so evicted turns recover cleanly)
-          if (reconnectAttempt > 0 && reconnectStatus === 2) {
+          if (reconnectAttempt > 0 && (effRs === 2 || endReconn.errorKind === 'session_not_found')) {
             pqSessionNotFoundRetries++;
             if (pqSessionNotFoundRetries <= MAX_PQ_SESSION_NOT_FOUND_RETRIES) {
-              return finishStream({ outcome: 'rollover', reason: `session-not-found-retry(#${pqSessionNotFoundRetries})`, delayMs: 1200 * Math.min(pqSessionNotFoundRetries, 3), msgs: streamMsgs, rs: reconnectStatus, grpc: info.grpcStatus });
+              return finishStream({ outcome: 'rollover', reason: `session-not-found-retry(#${pqSessionNotFoundRetries})`, delayMs: 1200 * Math.min(pqSessionNotFoundRetries, 3), msgs: streamMsgs, rs: 2, grpc: info.grpcStatus });
             }
-            return finishStream({ outcome: 'done', reason: 'session-not-found-exhausted(rs=2)', msgs: streamMsgs, rs: reconnectStatus, grpc: info.grpcStatus });
+            return finishStream({ outcome: 'done', reason: 'session-not-found-exhausted(rs=2)', msgs: streamMsgs, rs: 2, grpc: info.grpcStatus });
           }
           // Stream hit deadline / closed cleanly or with DEADLINE_EXCEEDED(4) / UNAVAILABLE(14) / UNAUTHENTICATED(16) / INTERNAL(13) / UNKNOWN(2) / null BEFORE end_of_data!
           const incomplete = !sawEndOfData && lastCompleteness !== 2 && !ertSessionComplete;
@@ -3102,7 +3493,7 @@ export async function runGemTurn({
           }
           // Official Gemini.app async-handoff polling safety net: on each rollover after attempt=0,
           // check GetConversationTurn so even if ert_session_complete was missed during an ERT reconnect gap,
-          // we still detect completeness===2 and finish cleanly with the full persisted final reply!
+          // we still emit any thoughts/partial text and detect completeness===2 cleanly!
           if (attempt >= 1 && activeConvId && activeReqId && !ertSessionComplete) {
             try {
               const poll = await fetchConversationTurnText(h2, {
@@ -3111,39 +3502,9 @@ export async function runGemTurn({
                 accessToken,
                 reqMeta,
               });
-              if (poll && poll.completeness === 2) {
-                lastCompleteness = 2;
-                sawEndOfData = true;
-                ertSessionComplete = true;
-                if (poll.toolConsents?.length) lastToolConsents = poll.toolConsents;
-                if (poll.generatedImages?.length) mergeGeneratedImages(poll.generatedImages);
-                if (poll.immersiveArtifacts?.length) mergeImmersiveArtifacts(poll.immersiveArtifacts);
-                if (poll.text && poll.text.length > rawLastText.length) {
-                  rawLastText = poll.text;
-                  const cardOnlyPoll = ACTION_CARD_URL_ONLY_RE.exec(poll.text);
-                  if (cardOnlyPoll) {
-                    lastActionCardUrl = cardOnlyPoll[1];
-                    lastText = poll.text;
-                  } else {
-                    lastActionCardUrl = '';
-                    const cleanPoll = trimTextBeforePendingPlaceholder(poll.text);
-                    const prev = lastText;
-                    if (poll.responseId && poll.responseId !== activeRespId) {
-                      activeRespId = poll.responseId;
-                      notifyConvIds();
-                    }
-                    if (!lastToolConsents.length && cleanPoll && cleanPoll !== prev) {
-                      lastText = cleanPoll;
-                      if (cleanPoll.startsWith(prev)) {
-                        const delta = cleanPoll.slice(prev.length);
-                        if (delta) onEvent?.({ type: 'text_delta', delta, full: cleanPoll });
-                      } else {
-                        onEvent?.({ type: 'text_replace', full: cleanPoll });
-                      }
-                    }
-                  }
-                }
-                gemStreamLog(account, activeConvId, `pq_rollover_poll_complete attempt=${attempt} textLen=${rawLastText.length}`);
+              const applied = applyRecoveredTurnSnapshot(poll);
+              if (applied.complete) {
+                gemStreamLog(account, activeConvId, `pq_rollover_poll_complete attempt=${attempt} textLen=${rawLastText.length} thoughtsLen=${lastThoughts.length}`);
                 break;
               }
             } catch {}
@@ -3168,40 +3529,14 @@ export async function runGemTurn({
                 accessToken,
                 reqMeta,
               });
-              if (rec?.toolConsents?.length) lastToolConsents = rec.toolConsents;
-              if (rec?.generatedImages?.length) mergeGeneratedImages(rec.generatedImages);
-              if (rec?.immersiveArtifacts?.length) mergeImmersiveArtifacts(rec.immersiveArtifacts);
-              if (rec?.text && rec.text.length > rawLastText.length) {
-                rawLastText = rec.text;
-                const cardOnlyRec = ACTION_CARD_URL_ONLY_RE.exec(rec.text);
-                if (cardOnlyRec) {
-                  lastActionCardUrl = cardOnlyRec[1];
-                  lastText = rec.text;
-                  stableCount = 0;
-                } else {
-                  lastActionCardUrl = '';
-                  const cleanRec = trimTextBeforePendingPlaceholder(rec.text);
-                  const prev = lastText;
-                  stableCount = 0;
-                  if (rec.responseId && rec.responseId !== activeRespId) {
-                    activeRespId = rec.responseId;
-                    notifyConvIds();
-                  }
-                  if (!lastToolConsents.length && cleanRec && cleanRec !== prev) {
-                    lastText = cleanRec;
-                    if (cleanRec.startsWith(prev)) {
-                      const delta = cleanRec.slice(prev.length);
-                      if (delta) onEvent?.({ type: 'text_delta', delta, full: cleanRec });
-                    } else {
-                      onEvent?.({ type: 'text_replace', full: cleanRec });
-                    }
-                  }
-                }
-                gemStreamLog(account, activeConvId, `turn_recovered_via_get_turn try=${tryIdx} comp=${rec.completeness} textLen=${rec.text.length} imgs=${rec.generatedImages.length} arts=${rec.immersiveArtifacts.length}`);
-                if (rec.completeness === 2) break;
+              const applied = applyRecoveredTurnSnapshot(rec);
+              if (applied.textGrew) {
+                stableCount = 0;
+                gemStreamLog(account, activeConvId, `turn_recovered_via_get_turn try=${tryIdx} comp=${rec?.completeness ?? 0} textLen=${rec?.text.length ?? 0} thoughtsLen=${lastThoughts.length} imgs=${rec?.generatedImages.length ?? 0} arts=${rec?.immersiveArtifacts.length ?? 0}`);
+                if (applied.complete) break;
               } else if (rawLastText.length > 0 || lastGeneratedImages.length > 0 || lastImmersiveArtifacts.length > 0) {
                 stableCount++;
-                if (rec?.completeness === 2 || stableCount >= 2) break;
+                if (applied.complete || stableCount >= 2) break;
               }
             } catch (recErr) {
               gemStreamLog(account, activeConvId, `turn_recover_err try=${tryIdx} err=${(recErr as Error | null)?.message || recErr}`);

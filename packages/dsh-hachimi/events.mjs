@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { mapToolInputForHachimi, mapToolNameForHachimi, MEDIA_MIMES } from '../gem-runtime/index.ts';
+import {
+  createStatusThoughtFormatter,
+  mapToolInputForHachimi,
+  mapToolNameForHachimi,
+  MEDIA_MIMES,
+} from '../gem-runtime/index.ts';
 
 export const SUPPORTED_IMAGE_MIME_TYPES = Object.freeze([
   'image/png',
@@ -253,8 +258,23 @@ export function formatStructuredPatchDiff(filePath, structuredPatch) {
  */
 export function createGemEventMapper({ cwd = '' } = {}) {
   let currentMessageId = null;
+  let rawThoughtMessageId = null;
   const streamedMessageIds = new Set();
   const seenToolCalls = new Map(); // toolCallId -> { name, input }
+  const statusFormatter = createStatusThoughtFormatter();
+
+  const ensureThoughtMessageId = () => {
+    if (currentMessageId) return currentMessageId;
+    if (!rawThoughtMessageId) {
+      rawThoughtMessageId = `gem_th_${randomUUID().slice(0, 12)}`;
+    }
+    return rawThoughtMessageId;
+  };
+
+  const resetRawThoughtBoundary = () => {
+    rawThoughtMessageId = null;
+    statusFormatter.onMessageBoundary();
+  };
 
   function mapEvent(ev) {
     if (!ev || typeof ev !== 'object') return [];
@@ -264,12 +284,14 @@ export function createGemEventMapper({ cwd = '' } = {}) {
     if (ev.type === 'stream_event' && ev.event && typeof ev.event === 'object') {
       const se = ev.event;
       if (se.type === 'message_start') {
+        resetRawThoughtBoundary();
         currentMessageId = se.message?.id || `gem_msg_${randomUUID().slice(0, 12)}`;
         streamedMessageIds.add(currentMessageId);
         return updates;
       }
       if (se.type === 'message_stop') {
         currentMessageId = null;
+        resetRawThoughtBoundary();
         return updates;
       }
       if (se.type === 'content_block_delta' && se.delta) {
@@ -286,7 +308,7 @@ export function createGemEventMapper({ cwd = '' } = {}) {
         ) {
           updates.push({
             sessionUpdate: 'agent_thought_chunk',
-            ...(currentMessageId ? { messageId: currentMessageId } : {}),
+            messageId: ensureThoughtMessageId(),
             content: { type: 'text', text: se.delta.thinking },
           });
         }
@@ -425,7 +447,19 @@ export function createGemEventMapper({ cwd = '' } = {}) {
     }
 
     // 5. Raw gem-client / LocalToolRuntime events (for direct/injected harnesses)
+    if (ev.type === 'status') {
+      const delta = statusFormatter.format(ev);
+      if (delta) {
+        updates.push({
+          sessionUpdate: 'agent_thought_chunk',
+          messageId: ensureThoughtMessageId(),
+          content: { type: 'text', text: delta },
+        });
+      }
+      return updates;
+    }
     if (ev.type === 'text_delta' && typeof ev.delta === 'string' && ev.delta.length > 0) {
+      resetRawThoughtBoundary();
       updates.push({
         sessionUpdate: 'agent_message_chunk',
         content: { type: 'text', text: ev.delta },
@@ -435,11 +469,13 @@ export function createGemEventMapper({ cwd = '' } = {}) {
     if (ev.type === 'thinking' && typeof ev.delta === 'string' && ev.delta.length > 0) {
       updates.push({
         sessionUpdate: 'agent_thought_chunk',
+        messageId: ensureThoughtMessageId(),
         content: { type: 'text', text: ev.delta },
       });
       return updates;
     }
     if (ev.type === 'tool_start') {
+      resetRawThoughtBoundary();
       const toolCallId = String(ev.callId || `toolu_${randomUUID().slice(0, 12)}`);
       const mappedName = mapToolNameForHachimi(String(ev.name || 'tool'), ev.args);
       const mappedInput = mapToolInputForHachimi(String(ev.name || 'tool'), ev.args, null, cwd);
@@ -472,6 +508,7 @@ export function createGemEventMapper({ cwd = '' } = {}) {
       return updates;
     }
     if (ev.type === 'web_search_start') {
+      resetRawThoughtBoundary();
       const toolCallId = String(ev.callId || `toolu_${randomUUID().slice(0, 12)}`);
       const query = String(ev.query || '').trim();
       seenToolCalls.set(toolCallId, { name: 'WebSearch', input: { query } });

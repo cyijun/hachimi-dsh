@@ -286,6 +286,15 @@ export function createHachimiAcpRouter({
       cwd: s.cwd,
       model: s.model,
       resume: Boolean(s.gemConvId),
+      ...(s.gemConvId
+        ? {
+            initialConv: {
+              cid: s.gemConvId,
+              rid: s.lastReqId || '',
+              rcid: s.lastRespId || '',
+            },
+          }
+        : {}),
       permissionMode: s.permissionMode,
       beforeToolExecute: s.permissionGate,
       officialAuth: {

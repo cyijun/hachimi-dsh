@@ -34,20 +34,30 @@ export {
 } from './gem/gem-state.ts';
 
 export {
+  buildProcessQueryInitReq,
   createGemTransport,
+  createStatusThoughtFormatter,
+  decodeConversationTurnResponse,
   detectRequestedMode,
   fetchGemQuota,
   GEM_GENERATED_IMAGE_DIR,
   GEM_MODELS,
+  parseProcessQueryReconnectStatus,
+  parseStatusUpdateBuf,
   resolveGemEffort,
   resolveGemModel,
   runGemTurn,
+  type DecodedConversationTurn,
   type DetectedModeResult,
   type FetchGemQuotaResult,
   type GemExecutionMode,
+  type GemStatusEvent,
   type GemTurnOptions,
   type GemTurnResult,
+  type ProcessQueryReconnectClassification,
   type QueryAttachmentInput,
+  type StatusThoughtFormatter,
+  type StatusUpdateParsed,
 } from './gem/gem-client.ts';
 
 export {

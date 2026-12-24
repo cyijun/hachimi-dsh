@@ -17,6 +17,7 @@ import { ensureSpaceLayout, resolveSpace } from '../space-runtime.ts';
 import { loginViaOrangeFinger, readGemAuth } from './gem-auth.ts';
 import {
   createGemTransport,
+  createStatusThoughtFormatter,
   detectRequestedMode,
   resolveGemEffort,
   resolveGemModel,
@@ -70,6 +71,7 @@ export interface LaunchGemOptions {
   model?: string;
   resume?: boolean;
   sessionId?: string;
+  initialConv?: { cid: string; rid?: string; rcid?: string } | null;
   cwd: string;
   onEvent: (ev: Record<string, unknown>) => void;
   onError?: (err: unknown) => void;
@@ -79,6 +81,7 @@ export interface LaunchGemOptions {
   spaceId?: string;
   beforeToolExecute?: BeforeToolExecuteHook | null;
   permissionMode?: string;
+  runTurnImpl?: typeof runGemTurn;
 }
 
 export interface GemRunnerChild extends EventEmitter {
@@ -457,6 +460,7 @@ export function launchGem({
   model,
   resume,
   sessionId,
+  initialConv = null,
   cwd,
   onEvent,
   onError,
@@ -466,6 +470,7 @@ export function launchGem({
   spaceId,
   beforeToolExecute = null,
   permissionMode = 'ask',
+  runTurnImpl = runGemTurn,
 }: LaunchGemOptions): GemRunnerChild {
   const root = resolveHachimiRoot(explicitRoot);
   const child = new EventEmitter() as GemRunnerChild;
@@ -684,6 +689,8 @@ export function launchGem({
         conv = { cid: saved.cid, rid: saved.rid || '', rcid: saved.rcid || '' };
         usedCtx = Number(saved.usedCtx || 0);
         if (saved.mode) activeMode = saved.mode;
+      } else if (initialConv?.cid) {
+        conv = { cid: initialConv.cid, rid: initialConv.rid || '', rcid: initialConv.rcid || '' };
       }
     }
 
@@ -826,7 +833,22 @@ export function launchGem({
       let turnEventsClosed = false;
       const pendingTools = new Map<string, PendingToolRecord>();
       const recentLocalTools: Array<{ name: string; label: string; output: string }> = [];
+      const statusFormatter = createStatusThoughtFormatter();
       let consentContinuation: UserMessageEnvelope | null = null;
+
+      const emitThinkingDelta = (delta: string): void => {
+        if (!delta) return;
+        ensureMsgStart();
+        closeTextIfOpen();
+        if (thinkingIdx < 0) {
+          thinkingIdx = nextBlockIdx++;
+          emit({ type: 'stream_event', event: { type: 'content_block_start', index: thinkingIdx, content_block: { type: 'thinking', thinking: '' } } });
+        }
+        streamedThinking += delta;
+        curMsgThinking += delta;
+        turnOutputTokens += estimateTokens(delta);
+        emit({ type: 'stream_event', event: { type: 'content_block_delta', index: thinkingIdx, delta: { type: 'thinking_delta', thinking: delta } } });
+      };
 
       const ensureMsgStart = (): void => {
         if (curMsgId) return;
@@ -878,6 +900,7 @@ export function launchGem({
         curMsgThinking = '';
         curMsgText = '';
         sawTextInCurMsg = false;
+        statusFormatter.onMessageBoundary();
       };
 
       void sawTextInCurMsg;
@@ -892,7 +915,7 @@ export function launchGem({
         const bundledMcpServers = mcpRegistry.buildBundledMcpDeclarations();
         const toolDeclarations = mcpRegistry.buildToolDeclarations({ includeDirectTools: true });
 
-        const res = await runGemTurn({
+        const res = await runTurnImpl({
           root,
           account,
           egressId,
@@ -919,13 +942,20 @@ export function launchGem({
           onEvent(ev) {
             if (stopped || turnEventsClosed || abort.signal.aborted) return;
             if (ev.type === 'conversation_id' && ev.conversationId) {
-              // Persist conversationId immediately so mid-turn steer aborts never lose the active Janus session!
+              // Persist conversationId immediately and forward to downstream hosts (e.g. dsh-hachimi router)
+              // so mid-turn steer aborts and cross-process ACP restarts never lose the active Janus session!
               conv = {
                 cid: ev.conversationId,
                 rid: ev.requestId || conv?.rid || '',
                 rcid: ev.responseId || conv?.rcid || '',
               };
               setGemSession(root, sid, { ...conv, usedCtx, mode: activeMode, account });
+              emit({
+                type: 'conversation_id',
+                conversationId: conv.cid,
+                requestId: conv.rid,
+                responseId: conv.rcid,
+              });
               return;
             }
             // Render server-side Google Search using Hachimi's native WebSearch tool card (identical to ordinary tools).
@@ -959,17 +989,13 @@ export function launchGem({
               }
               return;
             }
+            if (ev.type === 'status') {
+              const delta = statusFormatter.format(ev);
+              if (delta) emitThinkingDelta(delta);
+              return;
+            }
             if (ev.type === 'thinking' && ev.delta) {
-              ensureMsgStart();
-              closeTextIfOpen();
-              if (thinkingIdx < 0) {
-                thinkingIdx = nextBlockIdx++;
-                emit({ type: 'stream_event', event: { type: 'content_block_start', index: thinkingIdx, content_block: { type: 'thinking', thinking: '' } } });
-              }
-              streamedThinking += ev.delta;
-              curMsgThinking += ev.delta;
-              turnOutputTokens += estimateTokens(ev.delta);
-              emit({ type: 'stream_event', event: { type: 'content_block_delta', index: thinkingIdx, delta: { type: 'thinking_delta', thinking: ev.delta } } });
+              emitThinkingDelta(ev.delta);
             } else if (ev.type === 'tool_start') {
               // Close any active streaming message and any completed server-side search before emitting a local tool card
               closeMessage();
@@ -1136,11 +1162,21 @@ export function launchGem({
         const declinedNames = consentList.map((c) => c.toolName || c.toolId).filter(Boolean).join(', ') || 'Google Workspace';
 
         if (res.conversationId) {
-          conv = {
+          const nextConv = {
             cid: res.conversationId,
             rid: res.requestId || conv?.rid || '',
             rcid: res.responseId || conv?.rcid || '',
           };
+          const convChanged = !conv || conv.cid !== nextConv.cid || conv.rid !== nextConv.rid || conv.rcid !== nextConv.rcid;
+          conv = nextConv;
+          if (convChanged) {
+            emit({
+              type: 'conversation_id',
+              conversationId: conv.cid,
+              requestId: conv.rid,
+              responseId: conv.rcid,
+            });
+          }
         }
 
         const actionCardUrl = typeof res.actionCardUrl === 'string' ? res.actionCardUrl : '';

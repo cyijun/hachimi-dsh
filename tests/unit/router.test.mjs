@@ -7,6 +7,7 @@ import { createHachimiAcpRouter } from '../../packages/dsh-hachimi/router.mjs';
 import { queryHachimiQuota, resolveEffectiveGemAccount } from '../../packages/dsh-hachimi/quota.mjs';
 import { createSessionStore } from '../../packages/dsh-hachimi/session.mjs';
 import {
+  launchGem,
   readActiveAccount,
   writeActiveAccount,
   writeGemAuth,
@@ -503,6 +504,203 @@ describe('router.mjs: lifecycle, cancellation, stale frame drop, /hachimi-quota,
     } finally {
       await h.cleanup();
       rmSync(hachimiRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('persists gemConvId across processes via real launchGem and streams status/thoughts as agent_thought_chunk with messageId', async () => {
+    const sharedDir = mkdtempSync(join(tmpdir(), 'hachimi-persist-e2e-'));
+    const stateDir = join(sharedDir, 'sessions');
+    const hachimiRoot = join(sharedDir, 'hachimi-root');
+    writeGemAuth(hachimiRoot, 'persist@example.com', {
+      account: 'persist@example.com',
+      egressId: 'test-egress',
+      refreshToken: 'dummy-refresh',
+      accessToken: 'dummy-access',
+      expiresAt: Date.now() + 3600_000,
+    });
+    writeActiveAccount(hachimiRoot, 'persist@example.com');
+
+    const observedRunTurnOpts = [];
+    const makeRunnerFactory = () => (opts) =>
+      launchGem({
+        ...opts,
+        runTurnImpl: async (turnOpts) => {
+          observedRunTurnOpts.push({
+            conversationId: turnOpts.conversationId,
+            parentRequestId: turnOpts.parentRequestId,
+            parentResponseId: turnOpts.parentResponseId,
+          });
+          turnOpts.onEvent?.({
+            type: 'conversation_id',
+            conversationId: 'c_persisted_e2e',
+            requestId: 'r_persisted_1',
+            responseId: '',
+          });
+          turnOpts.onEvent?.({
+            type: 'status',
+            title: 'Diagnostics',
+            subtitle: 'Running local probe',
+            narration: 'Checking directory status before executing tool',
+            goalStepText: 'Inspect target directory',
+            goalStepStatus: 1,
+            text: 'Checking directory status before executing tool',
+            toolLabel: '',
+          });
+          turnOpts.onEvent?.({ type: 'tool_start', callId: 'c_tool_1', name: 'run_command', args: { CommandLine: 'echo ok' } });
+          turnOpts.onEvent?.({ type: 'tool_end', callId: 'c_tool_1', name: 'run_command', ok: true, result: { stdout: 'ok\n' } });
+          turnOpts.onEvent?.({ type: 'thinking', delta: 'Tool succeeded, drafting summary.', full: 'Tool succeeded, drafting summary.', header: '' });
+          turnOpts.onEvent?.({ type: 'text_delta', delta: 'Done!', full: 'Done!' });
+          return {
+            text: 'Done!',
+            thoughts: 'Tool succeeded, drafting summary.',
+            conversationId: 'c_persisted_e2e',
+            requestId: 'r_persisted_1',
+            responseId: 'rc_persisted_1',
+            model: 'Neon High',
+            exitIp: '203.0.113.10',
+            toolConsents: [],
+          };
+        },
+      });
+
+    // Helper to spin up a fresh router against the SAME persistent stateDir (simulating process restart)
+    const startRouter = () => {
+      let inCtrl;
+      const readable = new ReadableStream({ start(c) { inCtrl = c; } });
+      const received = [];
+      const waiters = [];
+      const writable = new WritableStream({
+        write(msg) {
+          received.push(msg);
+          for (let i = waiters.length - 1; i >= 0; i--) {
+            if (waiters[i].pred(msg)) waiters.splice(i, 1)[0].resolve(msg);
+          }
+        },
+      });
+      const store = createSessionStore(stateDir);
+      const router = createHachimiAcpRouter({
+        wire: { readable, writable },
+        config: { hachimiRoot, permissionMode: 'ask' },
+        sessionStore: store,
+        runnerFactory: makeRunnerFactory(),
+      });
+      const dshWriter = router.writable.getWriter();
+      (async () => {
+        const reader = router.readable.getReader();
+        try {
+          while (true) {
+            const { done, value: msg } = await reader.read();
+            if (done) break;
+            if (msg.method === 'session/new') {
+              await dshWriter.write({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  sessionId: 'sess-e2e-persist',
+                  configOptions: [
+                    { id: 'model', currentValue: '["hachimi","neon"]' },
+                    { id: 'reasoning_effort', currentValue: 'high' },
+                  ],
+                },
+              });
+            } else if (msg.method === 'session/resume') {
+              await dshWriter.write({
+                jsonrpc: '2.0',
+                id: msg.id,
+                result: {
+                  configOptions: [
+                    { id: 'model', currentValue: '["hachimi","neon"]' },
+                    { id: 'reasoning_effort', currentValue: 'high' },
+                  ],
+                },
+              });
+            }
+          }
+        } catch {}
+      })();
+      const waitFor = (pred, timeoutMs = 4000) => {
+        const existing = received.find(pred);
+        if (existing) return Promise.resolve(existing);
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('Timed out waiting for ACP response')), timeoutMs);
+          waiters.push({ pred, resolve(m) { clearTimeout(timer); resolve(m); } });
+        });
+      };
+      return {
+        send: (m) => inCtrl.enqueue(m),
+        waitFor,
+        received,
+        store,
+        close: async () => { try { inCtrl.close(); } catch {} await router.closeAll(); },
+      };
+    };
+
+    const proc1 = startRouter();
+    let proc2 = null;
+    try {
+      proc1.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: sharedDir, mcpServers: [] } });
+      await proc1.waitFor((m) => m.id === 1);
+
+      proc1.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/prompt',
+        params: { sessionId: 'sess-e2e-persist', prompt: [{ type: 'text', text: 'first turn' }] },
+      });
+      const r1 = await proc1.waitFor((m) => m.id === 2);
+      assert.equal(r1.result.stopReason, 'end_turn');
+
+      // Verify ACP updates include agent_thought_chunk with messageId before and after tool_call
+      const updates = proc1.received
+        .filter((m) => m.method === 'session/update')
+        .map((m) => m.params.update);
+      const thoughts = updates.filter((u) => u.sessionUpdate === 'agent_thought_chunk');
+      assert.ok(thoughts.length >= 2, `expected >=2 agent_thought_chunk updates, got ${thoughts.length}`);
+      for (const th of thoughts) {
+        assert.ok(typeof th.messageId === 'string' && th.messageId.length > 0, 'agent_thought_chunk must carry messageId');
+      }
+      assert.match(thoughts[0].content.text, /Checking directory status/);
+      assert.match(thoughts.at(-1).content.text, /Tool succeeded, drafting summary/);
+
+      // Verify gemConvId, lastReqId, lastRespId persisted in sessionStore JSON on disk!
+      const saved = proc1.store.get('sess-e2e-persist');
+      assert.equal(saved.gemConvId, 'c_persisted_e2e');
+      assert.equal(saved.lastReqId, 'r_persisted_1');
+      assert.equal(saved.lastRespId, 'rc_persisted_1');
+
+      await proc1.close();
+
+      // Simulate a fresh process: delete gem-sessions.json to prove stateDir alone restores cross-process!
+      rmSync(join(hachimiRoot, 'gem-sessions.json'), { force: true });
+
+      proc2 = startRouter();
+      proc2.send({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'session/load',
+        params: { sessionId: 'sess-e2e-persist', cwd: sharedDir, mcpServers: [] },
+      });
+      await proc2.waitFor((m) => m.id === 10);
+
+      proc2.send({
+        jsonrpc: '2.0',
+        id: 11,
+        method: 'session/prompt',
+        params: { sessionId: 'sess-e2e-persist', prompt: [{ type: 'text', text: 'second turn after restart' }] },
+      });
+      const r2 = await proc2.waitFor((m) => m.id === 11);
+      assert.equal(r2.result.stopReason, 'end_turn');
+
+      assert.equal(observedRunTurnOpts.length, 2);
+      assert.deepEqual(observedRunTurnOpts[1], {
+        conversationId: 'c_persisted_e2e',
+        parentRequestId: 'r_persisted_1',
+        parentResponseId: 'rc_persisted_1',
+      });
+    } finally {
+      await proc1.close().catch(() => {});
+      if (proc2) await proc2.close().catch(() => {});
+      rmSync(sharedDir, { recursive: true, force: true });
     }
   });
 });

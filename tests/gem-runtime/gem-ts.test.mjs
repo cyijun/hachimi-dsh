@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
@@ -209,6 +209,185 @@ describe('gem-client.ts protocol decoding & ToolConsentBlock parity', () => {
     assert.equal(client.detectRequestedMode('切到云端 Linux 环境', 'task').mode, 'cloud-task');
     assert.equal(client.detectRequestedMode('切回本机 Mac 环境', 'cloud-task').mode, 'task');
   });
+
+  it('preserves narration, goalStepText, title, subtitle alongside step1 in parseStatusUpdateBuf and deduplicates thoughts', async () => {
+    const proto = await import('../../packages/gem-runtime/gem/gem-proto.ts');
+    const client = await import('../../packages/gem-runtime/gem/gem-client.ts');
+
+    const step1Buf = proto.encodeMessage([
+      proto.fieldString(1, 'Inspecting package.json scripts'),
+      proto.fieldVarint(4, 1),
+      proto.fieldString(5, 'Viewing file'),
+      proto.fieldString(9, 'step_1'),
+      proto.fieldString(10, 'call_1'),
+    ]);
+    const step3Buf = proto.encodeMessage([
+      proto.fieldVarint(2, 1),
+      proto.fieldString(3, 'Check repository test scripts'),
+    ]);
+    const remyStateBuf = proto.encodeMessage([
+      proto.fieldMessage(1, step1Buf),
+      proto.fieldMessage(3, step3Buf),
+      proto.fieldString(4, 'Reading package.json to see how tests are configured.'),
+      proto.fieldString(9, 'Test Script Audit'),
+      proto.fieldString(10, 'Verifying package scripts'),
+    ]);
+    const statusBuf = proto.encodeMessage([proto.fieldMessage(13, remyStateBuf)]);
+    const parsed = client.parseStatusUpdateBuf(statusBuf);
+
+    assert.ok(parsed);
+    assert.equal(parsed.narration, 'Reading package.json to see how tests are configured.');
+    assert.equal(parsed.goalStepText, 'Check repository test scripts');
+    assert.equal(parsed.goalStepStatus, 1);
+    assert.equal(parsed.stepTitle, 'Inspecting package.json scripts');
+    assert.equal(parsed.title, 'Test Script Audit');
+    assert.equal(parsed.subtitle, 'Verifying package scripts');
+    assert.equal(parsed.text, 'Reading package.json to see how tests are configured.');
+
+    // Fallback narration from f13.f6.f1 when f13.f4 is empty
+    const f6Status = client.parseStatusUpdateBuf(
+      proto.encodeMessage([
+        proto.fieldMessage(13, [
+          proto.fieldMessage(6, [proto.fieldString(1, 'Fallback narration via f6')]),
+        ]),
+      ]),
+    );
+    assert.equal(f6Status?.narration, 'Fallback narration via f6');
+
+    // Formatter deduplication, incremental narration, and spinner suppression
+    const fmt = client.createStatusThoughtFormatter();
+    assert.equal(fmt.format({ text: 'Running command', toolLabel: 'Running command' }), '');
+    const c1 = fmt.format({
+      title: 'Test Script Audit',
+      subtitle: 'Verifying package scripts',
+      narration: 'Reading package.json',
+      goalStepText: 'Check repository test scripts',
+      goalStepStatus: 1,
+      stepTitle: 'Inspecting package.json scripts',
+    });
+    assert.match(c1, /Test Script Audit — Verifying package scripts/);
+    assert.match(c1, /Reading package\.json/);
+    assert.match(c1, /Check repository test scripts/);
+    assert.match(c1, /Inspecting package\.json scripts/);
+
+    // Exact duplicate suppressed
+    assert.equal(
+      fmt.format({
+        title: 'Test Script Audit',
+        subtitle: 'Verifying package scripts',
+        narration: 'Reading package.json',
+        goalStepText: 'Check repository test scripts',
+        stepTitle: 'Inspecting package.json scripts',
+      }),
+      '',
+    );
+
+    // Prefix-extended narration emits only the incremental suffix
+    const c2 = fmt.format({ narration: 'Reading package.json and lockfile.' });
+    assert.equal(c2, ' and lockfile.');
+
+    // Completed goalStepText skipped if subtitle already summarizes completion
+    fmt.onMessageBoundary();
+    const c3 = fmt.format({
+      subtitle: 'Finished checking scripts.',
+      goalStepText: 'Completed repository script check',
+      goalStepStatus: 2,
+    });
+    assert.equal(c3, 'Finished checking scripts.');
+  });
+
+  it('decodes GetConversationTurn thoughts and encodes/decodes RECONNECT_TO_EXISTING_TURN', async () => {
+    const proto = await import('../../packages/gem-runtime/gem/gem-proto.ts');
+    const client = await import('../../packages/gem-runtime/gem/gem-client.ts');
+
+    // 1. GetConversationTurn payload decoding with thoughts + thoughtHeader + text
+    const mrBuf = proto.encodeMessage([
+      proto.fieldString(1, 'rc_turn_42'),
+      proto.fieldString(4, 'Final answer text.'),
+      proto.fieldMessage(12, [proto.fieldString(1, 'Recovered thought summary')]),
+      proto.fieldMessage(16, [proto.fieldString(1, 'Synthesizing')]),
+      proto.fieldVarint(19, 2),
+    ]);
+    const getTurnPayload = proto.encodeMessage([
+      proto.fieldMessage(1, [
+        proto.fieldMessage(4, [proto.fieldMessage(1, mrBuf)]),
+      ]),
+    ]);
+    const snap = client.decodeConversationTurnResponse(getTurnPayload);
+    assert.ok(snap);
+    assert.equal(snap.responseId, 'rc_turn_42');
+    assert.equal(snap.text, 'Final answer text.');
+    assert.equal(snap.thoughts, 'Recovered thought summary');
+    assert.equal(snap.thoughtHeader, 'Synthesizing');
+    assert.equal(snap.completeness, 2);
+
+    // 2. ProcessQueryInitialRequest construction (attempt=0 vs attempt>=1)
+    const reqMeta = proto.encodeMessage([proto.fieldString(2, 'en-US')]);
+    const clientGenReq = proto.encodeMessage([proto.fieldVarint(26, 41)]);
+    const contBuf = proto.encodeMessage([proto.fieldString(1, 'c_abc123')]);
+    const routingBuf = proto.encodeMessage([proto.fieldString(1, 'route_tok_xyz')]);
+
+    const init0 = proto.decodeFields(
+      client.buildProcessQueryInitReq({
+        reqMeta,
+        turnToken: '11111111-2222-3333-4444-555555555555',
+        clientGenReq,
+        reconnectAttempt: 0,
+        contBuf,
+        routingBuf,
+      }),
+    );
+    assert.equal(proto.getVarint(init0, 7, 0), 1);
+    assert.equal(proto.getVarint(init0, 8, 0), 1);
+    assert.equal(proto.getBytes(init0, 6), null);
+    assert.equal(proto.getField(init0, 9), null);
+    assert.equal(proto.getBytes(init0, 11), null);
+    assert.ok(proto.getBytes(init0, 1001));
+    assert.ok(proto.getBytes(init0, 1004) !== null);
+
+    const init2 = proto.decodeFields(
+      client.buildProcessQueryInitReq({
+        reqMeta,
+        turnToken: '11111111-2222-3333-4444-555555555555',
+        clientGenReq,
+        reconnectAttempt: 2,
+        contBuf,
+        routingBuf,
+      }),
+    );
+    assert.equal(proto.getVarint(init2, 7, 0), 1);
+    assert.equal(proto.getVarint(init2, 8, 0), 2);
+    assert.equal(proto.getVarint(init2, 9, 0), 2);
+    assert.equal(proto.getString(proto.decodeFields(proto.getBytes(init2, 2)), 1), '11111111-2222-3333-4444-555555555555');
+    assert.equal(proto.getString(proto.decodeFields(proto.getBytes(init2, 6)), 1), 'c_abc123');
+    assert.equal(proto.getString(proto.decodeFields(proto.getBytes(init2, 11)), 1), 'route_tok_xyz');
+
+    // 3. Reconnect status decoding from ext1000 & gRPC 9 ResQue errors
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(proto.encodeMessage([proto.fieldVarint(2, 1)])),
+      { reconnectStatus: 1, errorKind: 'none' },
+    );
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(proto.encodeMessage([proto.fieldVarint(2, 2)])),
+      { reconnectStatus: 2, errorKind: 'session_not_found' },
+    );
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(proto.encodeMessage([proto.fieldVarint(2, 3)])),
+      { reconnectStatus: 3, errorKind: 'already_completed' },
+    );
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(null, 9, 'ResQue: reconnect requested but turn has already completed.'),
+      { reconnectStatus: 3, errorKind: 'already_completed' },
+    );
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(null, 9, 'BardErrorCode::RECONNECT_SESSION_UNKNOWN: no session found'),
+      { reconnectStatus: 2, errorKind: 'session_not_found' },
+    );
+    assert.deepEqual(
+      client.parseProcessQueryReconnectStatus(null, 9, 'LiveFailedPreconditionException: Prefetch response for unknown prefetchId'),
+      { reconnectStatus: 0, errorKind: 'prefetch_mismatch' },
+    );
+  });
 });
 
 describe('gem-tools.ts & gem-runner.ts pure helpers', () => {
@@ -257,6 +436,121 @@ describe('gem-tools.ts & gem-runner.ts pure helpers', () => {
       assert.equal(atts[0].mimeType, 'image/png');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('launchGem forwards conversation_id, converts status & recovered thoughts to thinking_delta, and resumes via initialConv', async () => {
+    const auth = await import('../../packages/gem-runtime/gem/gem-auth.ts');
+    const runner = await import('../../packages/gem-runtime/gem/gem-runner.ts');
+
+    const root = mkdtempSync(join(tmpdir(), 'gem-runner-unit-'));
+    const cwd = join(root, 'cwd');
+    mkdirSync(cwd, { recursive: true });
+    try {
+      auth.writeGemAuth(root, 'tester@example.com', {
+        account: 'tester@example.com',
+        egressId: 'test-egress',
+        refreshToken: 'dummy-refresh',
+        accessToken: 'dummy-access',
+        expiresAt: Date.now() + 3600_000,
+      });
+
+      const emitted = [];
+      const seenTurns = [];
+      const child = runner.launchGem({
+        root,
+        cwd,
+        sessionId: 'acp-unit-1',
+        resume: true,
+        initialConv: { cid: 'c_prev_1', rid: 'r_prev_1', rcid: 'rc_prev_1' },
+        officialAuth: { accountEmail: 'tester@example.com', egressId: 'test-egress', gemModel: 'neon', gemEffort: 'high' },
+        onEvent(ev) {
+          emitted.push(ev);
+        },
+        runTurnImpl: async (opts) => {
+          seenTurns.push({
+            conversationId: opts.conversationId,
+            parentRequestId: opts.parentRequestId,
+            parentResponseId: opts.parentResponseId,
+          });
+          opts.onEvent?.({ type: 'conversation_id', conversationId: 'c_live_99', requestId: 'r_live_99', responseId: '' });
+          opts.onEvent?.({
+            type: 'status',
+            text: 'Checking repo layout',
+            toolLabel: 'Viewing file',
+            title: 'Repo Audit',
+            subtitle: 'Scanning workspace files',
+            narration: 'Checking repo layout',
+            goalStepText: 'Inspect repository structure',
+            goalStepStatus: 1,
+            stepTitle: 'Reading package.json',
+          });
+          // Duplicate status should be deduplicated
+          opts.onEvent?.({
+            type: 'status',
+            text: 'Checking repo layout',
+            toolLabel: 'Viewing file',
+            narration: 'Checking repo layout',
+          });
+          opts.onEvent?.({ type: 'tool_start', callId: 'call_1', name: 'view_file', args: { AbsolutePath: join(cwd, 'a.txt') } });
+          opts.onEvent?.({ type: 'tool_end', callId: 'call_1', name: 'view_file', ok: true, result: { content: 'ok' } });
+          // Recovered thought from GetConversationTurn
+          opts.onEvent?.({ type: 'thinking', delta: 'Post-tool recovered thought', full: 'Post-tool recovered thought', header: 'Reviewing' });
+          opts.onEvent?.({ type: 'text_delta', delta: 'All checks passed.', full: 'All checks passed.' });
+          return {
+            text: 'All checks passed.',
+            thoughts: 'Post-tool recovered thought',
+            conversationId: 'c_live_99',
+            requestId: 'r_live_99',
+            responseId: 'rc_live_99',
+            model: 'Neon High',
+            exitIp: '203.0.113.1',
+            toolConsents: [],
+          };
+        },
+      });
+
+      await new Promise((resolveDone, rejectDone) => {
+        const timer = setTimeout(() => rejectDone(new Error('launchGem turn timed out')), 5000);
+        const orig = child.startTurn;
+        void orig;
+        const poll = setInterval(() => {
+          if (emitted.some((e) => e.type === 'result')) {
+            clearInterval(poll);
+            clearTimeout(timer);
+            resolveDone();
+          }
+        }, 20);
+        child.startTurn({ type: 'user', message: { role: 'user', content: 'run check' } });
+      });
+      child.close();
+
+      // Resumed from initialConv even without pre-existing gem-sessions.json entry
+      assert.deepEqual(seenTurns[0], {
+        conversationId: 'c_prev_1',
+        parentRequestId: 'r_prev_1',
+        parentResponseId: 'rc_prev_1',
+      });
+
+      // conversation_id events forwarded to host (both mid-turn and final responseId update)
+      const convEvents = emitted.filter((e) => e.type === 'conversation_id');
+      assert.ok(convEvents.length >= 2);
+      assert.equal(convEvents[0].conversationId, 'c_live_99');
+      assert.equal(convEvents[0].requestId, 'r_live_99');
+      assert.equal(convEvents.at(-1).responseId, 'rc_live_99');
+
+      // Status & recovered thoughts converted into stream_event thinking_delta blocks separated by tool call
+      const thinkingDeltas = emitted
+        .filter((e) => e.type === 'stream_event' && e.event?.type === 'content_block_delta' && e.event?.delta?.type === 'thinking_delta')
+        .map((e) => e.event.delta.thinking);
+      assert.equal(thinkingDeltas.length, 2);
+      assert.match(thinkingDeltas[0], /Repo Audit — Scanning workspace files/);
+      assert.match(thinkingDeltas[0], /Checking repo layout/);
+      assert.match(thinkingDeltas[0], /Inspect repository structure/);
+      assert.match(thinkingDeltas[0], /Reading package\.json/);
+      assert.equal(thinkingDeltas[1], 'Post-tool recovered thought');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });
