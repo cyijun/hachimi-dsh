@@ -2,6 +2,8 @@ import {
   evaluatePoolStatus,
   gemQuotaOf,
   listGemAccounts,
+  listGemConversations,
+  listGemDevices,
   probeGemProfile,
   readActiveAccount,
   readGemAuth,
@@ -244,5 +246,126 @@ export async function queryHachimiQuota({
     account: effectiveAccount,
     result,
     text: formatQuotaMarkdown(effectiveAccount, result, raw),
+  };
+}
+
+function formatEpochMs(ms) {
+  const n = Number(ms || 0);
+  if (!Number.isFinite(n) || n <= 0) return 'unknown';
+  return new Date(n).toISOString();
+}
+
+export function formatSessionsMarkdown(account, sessionsResult, devicesResult = null) {
+  const lines = [
+    '### Hachimi Cross-Device Sessions',
+    `- Account: \`${account || 'unconfigured'}\``,
+  ];
+
+  if (!sessionsResult?.ok) {
+    lines.push(`- Sessions: unavailable (${sessionsResult?.error || 'unknown error'})`);
+  } else {
+    const totalLabel = `${sessionsResult.totalCount}${sessionsResult.truncated ? '+' : ''}`;
+    const breakdown =
+      typeof sessionsResult.agentCount === 'number' && typeof sessionsResult.chatCount === 'number'
+        ? ` (agent: \`${sessionsResult.agentCount}\`, chat: \`${sessionsResult.chatCount}\`)`
+        : '';
+    lines.push(`- Total cloud conversations: **${totalLabel}**${breakdown}`);
+    lines.push(
+      `- Cross-device active (in-progress): **${sessionsResult.activeCount}** (\`${sessionsResult.activeCheckMethod || 'unknown'}\`, checked \`${sessionsResult.activeCheckedCount ?? 0}/${sessionsResult.activeCandidateCount ?? 0}\`)`,
+    );
+    const windowMin = Math.max(1, Math.round((Number(sessionsResult.recentWindowMs) || 600000) / 60000));
+    lines.push(`- Recently active (${windowMin}m): **${sessionsResult.recentActiveCount ?? 0}**`);
+  }
+
+  if (devicesResult?.ok) {
+    const devs = Array.isArray(devicesResult.devices) ? devicesResult.devices : [];
+    const hosts = devs.map((d) => `\`${d.host}\` (tools: ${d.toolDeclCount}, updated: ${formatEpochMs(d.updatedAtMs)})`);
+    lines.push(`- Registered devices: **${devicesResult.deviceCount ?? devs.length}**${hosts.length ? ` — ${hosts.join(', ')}` : ''}`);
+  } else if (devicesResult?.error) {
+    lines.push(`- Registered devices: unavailable (${devicesResult.error})`);
+  }
+
+  if (sessionsResult?.ok) {
+    const top = (Array.isArray(sessionsResult.sessions) ? sessionsResult.sessions : []).slice(0, 5);
+    lines.push('');
+    lines.push(`#### Latest ${top.length} Conversations`);
+    if (!top.length) {
+      lines.push('- (none)');
+    } else {
+      for (const s of top) {
+        const title = String(s.title || '(untitled)').replace(/\s+/g, ' ').trim().slice(0, 80);
+        const hostPart = s.deviceHost ? ` · \`${s.deviceHost}\`` : '';
+        lines.push(`- \`[${s.status}]\` **${title}** — \`${s.cid}\` · ${formatEpochMs(s.updatedAtMs)}${hostPart}`);
+      }
+    }
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Execute a `/hachimi-sessions` lookup via native read-only gRPC (`ListConversations` + `ListDevices`)
+ * without burning any Gemini turn or exposing tokens/secrets.
+ */
+export async function queryHachimiSessions({
+  account = null,
+  configAccount = null,
+  root = null,
+  egressId = null,
+  limit = 5,
+  maxPages = 10,
+  listConversationsFn = listGemConversations,
+  listDevicesFn = listGemDevices,
+} = {}) {
+  const resolvedRoot = resolveHachimiRoot(root);
+  const effectiveAccount = resolveEffectiveGemAccount({
+    explicitAccount: account,
+    root: resolvedRoot,
+    configAccount,
+  });
+  if (!effectiveAccount) {
+    return {
+      ok: false,
+      account: null,
+      text: [
+        '### Hachimi Cross-Device Sessions',
+        `- Root: \`${resolvedRoot}\``,
+        '- Status: no authenticated Gem account found.',
+        '- Setup: set `HACHIMI_ROOT` (default `~/.hachimi`) and run `gem auth login --account <email>`.',
+      ].join('\n'),
+    };
+  }
+
+  const [sessSettled, devSettled] = await Promise.allSettled([
+    listConversationsFn({
+      root: resolvedRoot,
+      account: effectiveAccount,
+      egressId,
+      limit,
+      maxPages,
+      includeActiveCheck: true,
+    }),
+    listDevicesFn({
+      root: resolvedRoot,
+      account: effectiveAccount,
+      egressId,
+    }),
+  ]);
+
+  const sessionsResult =
+    sessSettled.status === 'fulfilled'
+      ? sessSettled.value
+      : { ok: false, error: sessSettled.reason instanceof Error ? sessSettled.reason.message : String(sessSettled.reason) };
+  const devicesResult =
+    devSettled.status === 'fulfilled'
+      ? devSettled.value
+      : { ok: false, error: devSettled.reason instanceof Error ? devSettled.reason.message : String(devSettled.reason) };
+
+  return {
+    ok: Boolean(sessionsResult?.ok),
+    account: effectiveAccount,
+    sessions: sessionsResult,
+    devices: devicesResult,
+    text: formatSessionsMarkdown(effectiveAccount, sessionsResult, devicesResult),
   };
 }

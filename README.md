@@ -111,6 +111,10 @@ $GEM_CLI auth use <your-email>
 
 # 5. 安全移除账号（校验路径位于 gem-homes 内；若移除的是活跃账号则同步清理 active-account.json）
 $GEM_CLI auth remove <your-email> --yes
+
+# 6. 只读查看跨设备云端会话摘要与已注册设备（走账号锁出口，零 Gemini 对话轮次消耗）
+$GEM_CLI sessions [--account <your-email>] [--limit 10] [--max-pages 10] [--no-active-check] [--json]
+$GEM_CLI devices [--account <your-email>] [--json]
 ```
 
 ---
@@ -158,6 +162,7 @@ $GEM_CLI pool disable
 在 Orca / DSH ACP 会话中可直接输入以下命令（无论当前模型是 `hachimi/*` 还是 DeepSeek 均可使用，不消耗 Gemini 对话轮次）：
 
 - `/hachimi-quota [--force] [<email>]`：查询 5 小时 / 7 天配额窗口与重置时间。
+- `/hachimi-sessions [--account <email>]`：只读查询全设备云端会话总数、跨设备进行中/近 10 分钟活跃数、已注册设备与最新 5 条会话摘要（基于 `RobinService/ListConversations` + `ListConversationTurns` + `GeminiNotifyService/ListDevices`，零对话轮次消耗）。
 - `/hachimi-account` 或 `/hachimi-account list`：列出池模式状态、当前活跃账号、当前会话绑定账号、各账号实时 `leases/max`、出口 ID、独立出口健康态、冷却倒计时与令牌过期时间（绝不输出任何 Token/密钥）。
 - `/hachimi-account use <email>`：校验账号存在，更新 `$HACHIMI_ROOT/state/active-account.json` 与当前会话账号；**对新轮次与新会话生效，不会中断正在执行的轮次**。
 

@@ -4,7 +4,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { createHachimiAcpRouter } from '../../packages/dsh-hachimi/router.mjs';
-import { queryHachimiQuota, resolveEffectiveGemAccount } from '../../packages/dsh-hachimi/quota.mjs';
+import {
+  queryHachimiQuota,
+  queryHachimiSessions,
+  resolveEffectiveGemAccount,
+} from '../../packages/dsh-hachimi/quota.mjs';
 import { createSessionStore } from '../../packages/dsh-hachimi/session.mjs';
 import {
   launchGem,
@@ -13,7 +17,7 @@ import {
   writeGemAuth,
 } from '../../packages/gem-runtime/index.ts';
 
-function createMockHarness({ runnerFactory, quotaFn, config = {} } = {}) {
+function createMockHarness({ runnerFactory, quotaFn, sessionsFn, config = {} } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'hachimi-router-'));
   const sessionStore = createSessionStore(join(dir, 'sessions'));
 
@@ -44,6 +48,7 @@ function createMockHarness({ runnerFactory, quotaFn, config = {} } = {}) {
     sessionStore,
     runnerFactory,
     quotaFn,
+    sessionsFn,
     cancelDrainMs: 200,
   });
 
@@ -701,6 +706,119 @@ describe('router.mjs: lifecycle, cancellation, stale frame drop, /hachimi-quota,
       await proc1.close().catch(() => {});
       if (proc2) await proc2.close().catch(() => {});
       rmSync(sharedDir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles /hachimi-sessions [--account <email>] with zero Gemini turns even on non-hachimi models', async () => {
+    let startTurnCalls = 0;
+    const seenSessionCalls = [];
+    const h = createMockHarness({
+      runnerFactory: () => ({
+        startTurn: async () => {
+          startTurnCalls++;
+        },
+        close: () => {},
+      }),
+      sessionsFn: async (opts) => {
+        seenSessionCalls.push(opts);
+        return {
+          ok: true,
+          account: opts.account || 'default@example.com',
+          text: [
+            '### Hachimi Cross-Device Sessions',
+            `- Account: \`${opts.account || 'default@example.com'}\``,
+            '- Total cloud conversations: **120** (agent: `90`, chat: `30`)',
+            '- Cross-device active (in-progress): **3** (`list_conversation_turns_completeness`, checked `4/4`)',
+            '- Registered devices: **2** — `mac-a`, `mac-b`',
+          ].join('\n'),
+        };
+      },
+    });
+
+    try {
+      h.send({ jsonrpc: '2.0', id: 1, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+      const newRes = await h.waitFor((m) => m.id === 1);
+      const sid = newRes.result.sessionId;
+
+      // Switch to a non-hachimi model to verify /hachimi-sessions still intercepts cleanly
+      h.send({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'session/set_config_option',
+        params: { sessionId: sid, configId: 'model', value: '["deepseek-account","deepseek-v4-pro"]' },
+      });
+      await h.waitFor((m) => m.id === 2);
+
+      h.send({
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'session/prompt',
+        params: { sessionId: sid, prompt: [{ type: 'text', text: '/hachimi-sessions --account custom@example.com' }] },
+      });
+      const sRes = await h.waitFor((m) => m.id === 3);
+      assert.equal(sRes.result.stopReason, 'end_turn');
+      assert.equal(startTurnCalls, 0);
+      assert.equal(seenSessionCalls.length, 1);
+      assert.equal(seenSessionCalls[0].account, 'custom@example.com');
+
+      const chunk = h.receivedByClient.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('Hachimi Cross-Device Sessions'),
+      );
+      assert.ok(chunk);
+      assert.match(chunk.params.update.content.text, /custom@example\.com/);
+      assert.match(chunk.params.update.content.text, /Total cloud conversations: \*\*120\*\*/);
+    } finally {
+      await h.cleanup();
+    }
+  });
+
+  it('queryHachimiSessions formats sessions + devices and degrades gracefully when devices lookup fails', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'hachimi-sessions-quota-'));
+    try {
+      writeGemAuth(root, 'ops@example.com', {
+        account: 'ops@example.com',
+        access_token: 'tok-a',
+        refresh_token: 'tok-r',
+        egressId: 'eg-ops',
+      });
+
+      const res = await queryHachimiSessions({
+        root,
+        account: 'ops@example.com',
+        listConversationsFn: async () => ({
+          ok: true,
+          account: 'ops@example.com',
+          egressId: 'eg-ops',
+          exitIp: '203.0.113.5',
+          totalCount: 55,
+          agentCount: 40,
+          chatCount: 15,
+          truncated: true,
+          activeCount: 2,
+          activeCheckMethod: 'list_conversation_turns_completeness',
+          activeCheckedCount: 3,
+          activeCandidateCount: 3,
+          recentActiveCount: 3,
+          recentWindowMs: 600000,
+          sessions: [
+            { cid: 'c_1', title: 'Task One', updatedAtMs: 1798124900000, status: 'in_progress', responseId: 'rc_1', deviceHost: 'mac-ops' },
+            { cid: 'c_2', title: 'Task Two', updatedAtMs: 1798124800000, status: 'complete', responseId: 'rc_2' },
+          ],
+        }),
+        listDevicesFn: async () => {
+          throw new Error('devices RPC unavailable');
+        },
+      });
+
+      assert.equal(res.ok, true);
+      assert.equal(res.account, 'ops@example.com');
+      assert.match(res.text, /\*\*55\+\*\*/);
+      assert.match(res.text, /Cross-device active \(in-progress\): \*\*2\*\*/);
+      assert.match(res.text, /Recently active \(10m\): \*\*3\*\*/);
+      assert.match(res.text, /Registered devices: unavailable \(devices RPC unavailable\)/);
+      assert.match(res.text, /`\[in_progress\]` \*\*Task One\*\*/);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
     }
   });
 });

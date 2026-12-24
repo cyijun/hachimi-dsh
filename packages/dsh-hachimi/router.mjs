@@ -26,6 +26,7 @@ import {
 import { createPermissionGate, normalizePermissionMode } from './permissions.mjs';
 import {
   queryHachimiQuota,
+  queryHachimiSessions,
   resolveEffectiveGemAccount,
   runHachimiAccountCommand,
 } from './quota.mjs';
@@ -35,6 +36,7 @@ const DEFAULT_CANCEL_DRAIN_MS = 4000;
 const DEFAULT_PERMISSION_TIMEOUT_MS = 10 * 60 * 1000;
 const QUOTA_CMD_RE = /^\/hachimi-quota(?:\s+(.*))?$/i;
 const ACCOUNT_CMD_RE = /^\/hachimi-account(?:\s+(.*))?$/i;
+const SESSIONS_CMD_RE = /^\/hachimi-sessions(?:\s+(.*))?$/i;
 
 function parseModelConfigValue(configOptions) {
   if (!Array.isArray(configOptions)) return null;
@@ -84,6 +86,25 @@ function parseAccountCommand(text) {
   return { action: 'usage', email: '' };
 }
 
+function parseSessionsCommand(text) {
+  const m = SESSIONS_CMD_RE.exec(String(text || '').trim());
+  if (!m) return null;
+  const rest = String(m[1] || '').trim();
+  const tokens = rest ? rest.split(/\s+/).filter(Boolean) : [];
+  let account = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok === '--account' && tokens[i + 1] && !tokens[i + 1].startsWith('-')) {
+      account = tokens[++i];
+    } else if (tok.startsWith('--account=')) {
+      account = tok.slice('--account='.length).trim() || null;
+    } else if (!tok.startsWith('-') && !account) {
+      account = tok;
+    }
+  }
+  return { account };
+}
+
 function jsonRpcError(id, code, message) {
   return {
     jsonrpc: '2.0',
@@ -108,6 +129,7 @@ export function createHachimiAcpRouter({
   sessionStore = createSessionStore(config.stateDir),
   runnerFactory = launchGem,
   quotaFn = queryHachimiQuota,
+  sessionsFn = queryHachimiSessions,
   logger = console,
   cancelDrainMs = DEFAULT_CANCEL_DRAIN_MS,
   permissionTimeoutMs = DEFAULT_PERMISSION_TIMEOUT_MS,
@@ -599,6 +621,38 @@ export function createHachimiAcpRouter({
     }
   }
 
+  async function handleSessionsSlashCommand(s, msg, cmd) {
+    try {
+      const root = resolveHachimiRoot(config.hachimiRoot);
+      const resolvedAccount = resolveSessionAccount(s, cmd.account);
+      const res = await sessionsFn({
+        account: resolvedAccount,
+        configAccount: config.account || null,
+        root,
+        egressId: s.egressId ?? config.egressId ?? process.env.HACHIMI_EGRESS_ID ?? null,
+      });
+      await sendToClient({
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: s.acpSessionId,
+          update: {
+            sessionUpdate: 'agent_message_chunk',
+            content: { type: 'text', text: res.text },
+          },
+        },
+      });
+      await sendToClient({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: { stopReason: 'end_turn' },
+      });
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      await sendToClient(jsonRpcError(msg.id, -32603, `sessions check failed: ${detail}`));
+    }
+  }
+
   function enqueueHachimiPrompt(s, msg) {
     const plainText = extractPlainPromptText(msg.params?.prompt);
     const accountCmd = parseAccountCommand(plainText);
@@ -613,6 +667,13 @@ export function createHachimiAcpRouter({
       s.turnChain = s.turnChain
         .then(() => handleQuotaSlashCommand(s, msg, quotaCmd))
         .catch(() => {});
+      return;
+    }
+
+    const sessionsCmd = parseSessionsCommand(plainText);
+    if (sessionsCmd) {
+      // Zero Gemini turns and never interrupts or waits on an active turn
+      handleSessionsSlashCommand(s, msg, sessionsCmd).catch(() => {});
       return;
     }
 
@@ -981,7 +1042,8 @@ export function createHachimiAcpRouter({
               const plainText = extractPlainPromptText(msg.params?.prompt);
               const isQuotaCmd = QUOTA_CMD_RE.test(plainText.trim());
               const isAccountCmd = ACCOUNT_CMD_RE.test(plainText.trim());
-              if (s && (s.provider === HACHIMI_PROVIDER || isQuotaCmd || isAccountCmd)) {
+              const isSessionsCmd = SESSIONS_CMD_RE.test(plainText.trim());
+              if (s && (s.provider === HACHIMI_PROVIDER || isQuotaCmd || isAccountCmd || isSessionsCmd)) {
                 enqueueHachimiPrompt(s, msg);
                 continue;
               }

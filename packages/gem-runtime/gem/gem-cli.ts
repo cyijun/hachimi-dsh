@@ -20,6 +20,8 @@ import {
   fetchGemQuota,
   GEM_EFFORTS,
   GEM_MODELS,
+  listGemConversations,
+  listGemDevices,
   runGemTurn,
   type FetchGemQuotaResult,
 } from './gem-client.ts';
@@ -57,6 +59,8 @@ export interface GemCliDeps {
   loginPkce?: typeof loginViaPkce;
   loginOrangeFinger?: typeof loginViaOrangeFinger;
   fetchQuota?: typeof fetchGemQuota;
+  listConversations?: typeof listGemConversations;
+  listDevices?: typeof listGemDevices;
   promptInput?: (prompt: string) => Promise<string>;
   isTTY?: boolean;
 }
@@ -69,6 +73,7 @@ const BOOLEAN_FLAGS = new Set([
   'legacy-orangefinger',
   'with-quota',
   'yes',
+  'no-active-check',
 ]);
 
 export function parseArgs(argv: string[]): ParsedCliArgs {
@@ -118,6 +123,8 @@ export async function runGemCli(argv: string[], deps: GemCliDeps = {}): Promise<
   const doLoginPkce = deps.loginPkce || loginViaPkce;
   const doLoginLegacy = deps.loginOrangeFinger || loginViaOrangeFinger;
   const doFetchQuota = deps.fetchQuota || fetchGemQuota;
+  const doListConversations = deps.listConversations || listGemConversations;
+  const doListDevices = deps.listDevices || listGemDevices;
   const doPrompt = deps.promptInput || defaultConfirmPrompt;
   const isTTY = deps.isTTY !== undefined ? deps.isTTY : Boolean(process.stdin.isTTY);
 
@@ -141,6 +148,9 @@ Usage:
   gem pool set <email> [--max <1-15>] [--enabled true|false] [--json]
                                                        Configure per-account pool concurrency cap (default 14) & status
   gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
+  gem sessions [--account <email>] [--limit <n>] [--max-pages <n>] [--no-active-check] [--json]
+                                                       List cross-device cloud conversations & active/recent counts
+  gem devices [--account <email>] [--json]             List registered Janus desktop devices via gRPC
   gem models                                           List supported Janus models & efforts
   gem run --prompt <text> [--account <email>] [--cwd <dir>] [--mode task|cloud-task|deep-research]
           [--model neon|carbon|helium|auto] [--effort high|medium|low]
@@ -415,6 +425,89 @@ Usage:
         const wk = r.reading?.windows?.seven_day;
         const fmt = (w: { utilization: number } | undefined): string => (w ? `${Math.round(w.utilization * 100)}%` : '—');
         stdout(`${r.account} [${r.tierName}] (${r.egressId} ${r.exitIp})  5h=${fmt(h5)}  weekly=${fmt(wk)}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === 'sessions') {
+    const account = resolveGemAccount(root, {
+      explicitAccount: typeof flags.account === 'string' ? flags.account : null,
+    }) || '';
+    if (!account) {
+      stderr('No authenticated gem account. Run `gem auth login --account <email>` first.\n');
+      return 1;
+    }
+    const parsePosInt = (raw: string | boolean | undefined, name: string, fallback: number, maxVal: number): number | null => {
+      if (raw === undefined) return fallback;
+      const s = typeof raw === 'string' ? raw.trim() : '';
+      if (!/^\d+$/.test(s)) {
+        stderr(`Invalid --${name} value "${String(raw)}": expected positive integer\n`);
+        return null;
+      }
+      const n = Number.parseInt(s, 10);
+      if (n < 1 || n > maxVal) {
+        stderr(`Invalid --${name} value "${s}": must be between 1 and ${maxVal}\n`);
+        return null;
+      }
+      return n;
+    };
+    const limit = parsePosInt(flags.limit, 'limit', 10, 200);
+    if (limit === null) return 2;
+    const maxPages = parsePosInt(flags['max-pages'], 'max-pages', 10, 50);
+    if (maxPages === null) return 2;
+    const includeActiveCheck = !flags['no-active-check'];
+
+    const res = await doListConversations({
+      root,
+      account,
+      egressId: typeof flags.egress === 'string' ? flags.egress : null,
+      profileId: typeof flags.profile === 'string' ? flags.profile : null,
+      limit,
+      maxPages,
+      includeActiveCheck,
+    });
+
+    if (flags.json) {
+      stdout(JSON.stringify(res, null, 2) + '\n');
+    } else {
+      const totalLabel = `${res.totalCount}${res.truncated ? '+' : ''}`;
+      const egressLabel = res.egressId ? ` (${res.egressId}${res.exitIp ? ` ${res.exitIp}` : ''})` : '';
+      stdout(
+        `${res.account}${egressLabel}  total=${totalLabel} (agent=${res.agentCount}, chat=${res.chatCount})  active=${res.activeCount} [${res.activeCheckMethod}]  recent10m=${res.recentActiveCount}\n`,
+      );
+      for (const s of res.sessions) {
+        const ts = s.updatedAtMs > 0 ? new Date(s.updatedAtMs).toISOString() : 'unknown';
+        const hostTag = s.deviceHost ? ` @${s.deviceHost}` : '';
+        const title = (s.title || '(untitled)').replace(/\s+/g, ' ').slice(0, 72);
+        stdout(`  [${s.status}] ${s.cid}  ${ts}${hostTag}  ${title}\n`);
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === 'devices') {
+    const account = resolveGemAccount(root, {
+      explicitAccount: typeof flags.account === 'string' ? flags.account : null,
+    }) || '';
+    if (!account) {
+      stderr('No authenticated gem account. Run `gem auth login --account <email>` first.\n');
+      return 1;
+    }
+    const res = await doListDevices({
+      root,
+      account,
+      egressId: typeof flags.egress === 'string' ? flags.egress : null,
+      profileId: typeof flags.profile === 'string' ? flags.profile : null,
+    });
+    if (flags.json) {
+      stdout(JSON.stringify(res, null, 2) + '\n');
+    } else {
+      const egressLabel = res.egressId ? ` (${res.egressId}${res.exitIp ? ` ${res.exitIp}` : ''})` : '';
+      stdout(`${res.account}${egressLabel}  devices=${res.deviceCount}\n`);
+      for (const d of res.devices) {
+        const ts = d.updatedAtMs > 0 ? new Date(d.updatedAtMs).toISOString() : 'unknown';
+        stdout(`  ${d.host}  id=${d.deviceId || '—'}  updated=${ts}  tools=${d.toolDeclCount}\n`);
       }
     }
     return 0;

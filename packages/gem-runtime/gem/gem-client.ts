@@ -152,6 +152,116 @@ export interface FetchGemQuotaResult extends ParsedUsageResponse {
   exitIp: string;
 }
 
+export type GemConversationStatus = 'in_progress' | 'complete' | 'recent' | 'idle';
+
+export type GemActiveCheckMethod =
+  | 'list_conversation_turns_completeness'
+  | 'list_conversation_turns_completeness_partial'
+  | 'recent_updated_window';
+
+export interface DecodedConversationListItem {
+  cid: string;
+  title: string;
+  updatedAtMs: number;
+  responseId: string;
+  isAgentChat: boolean;
+  statusCode: number;
+  flags12: number;
+}
+
+export interface DecodedConversationListPage {
+  items: DecodedConversationListItem[];
+  nextPageToken: string;
+}
+
+export interface DecodedConversationTurnSummary {
+  cid: string;
+  requestId: string;
+  responseId: string;
+  completeness: number;
+  deviceId: string;
+  deviceHost: string;
+}
+
+export interface GemConversationSummary {
+  cid: string;
+  title: string;
+  updatedAtMs: number;
+  status: GemConversationStatus;
+  responseId: string;
+  requestId?: string;
+  completeness?: number;
+  isAgentChat?: boolean;
+  deviceHost?: string;
+}
+
+export type GemUnaryRpcFn = (req: { path: string; payload: Buffer; timeoutMs?: number }) => Promise<UnaryGrpcResult>;
+
+export interface ListGemConversationsOptions {
+  root: string;
+  account: string;
+  egressId?: string | null;
+  profileId?: string | null;
+  pageSize?: number;
+  maxPages?: number;
+  limit?: number;
+  recentWindowMs?: number;
+  includeActiveCheck?: boolean;
+  activeCheckLimit?: number;
+  activeCheckConcurrency?: number;
+  activeCheckWindowMs?: number;
+  includeChatConversations?: boolean;
+  nowMs?: number;
+  log?: GemLogFn | null;
+  unaryRpc?: GemUnaryRpcFn | null;
+}
+
+export interface ListGemConversationsResult {
+  ok: true;
+  account: string;
+  egressId: string | null | undefined;
+  exitIp: string;
+  totalCount: number;
+  agentCount: number;
+  chatCount: number;
+  truncated: boolean;
+  activeCount: number;
+  activeCheckMethod: GemActiveCheckMethod;
+  activeCheckedCount: number;
+  activeCandidateCount: number;
+  recentActiveCount: number;
+  recentWindowMs: number;
+  sessions: GemConversationSummary[];
+}
+
+export interface GemDeviceSummary {
+  host: string;
+  deviceId: string;
+  updatedAtMs: number;
+  toolDeclCount: number;
+  connectedFolderCount?: number;
+  enableRemoteCommand?: boolean;
+  osType?: number;
+}
+
+export interface ListGemDevicesOptions {
+  root: string;
+  account: string;
+  egressId?: string | null;
+  profileId?: string | null;
+  log?: GemLogFn | null;
+  unaryRpc?: GemUnaryRpcFn | null;
+}
+
+export interface ListGemDevicesResult {
+  ok: true;
+  account: string;
+  egressId: string | null | undefined;
+  exitIp: string;
+  deviceCount: number;
+  devices: GemDeviceSummary[];
+}
+
 export interface GemTransportReadyResult {
   auth: GemAuthRecord;
   egress: LockedEgressHandle;
@@ -1018,6 +1128,471 @@ export async function fetchGemQuota({
   } finally {
     egress.close();
   }
+}
+
+const DEFAULT_RECENT_ACTIVE_WINDOW_MS = 10 * 60 * 1000;
+const DEFAULT_LIST_CONVERSATIONS_PAGE_SIZE = 50;
+const DEFAULT_LIST_CONVERSATIONS_MAX_PAGES = 10;
+const DEFAULT_LIST_CONVERSATIONS_LIMIT = 20;
+const DEFAULT_ACTIVE_CHECK_LIMIT = 12;
+const DEFAULT_ACTIVE_CHECK_CONCURRENCY = 4;
+
+/** Decode a google.protobuf.Timestamp buffer ({ f1: seconds, f2: nanos }) into epoch milliseconds. */
+export function decodeTimestampMs(buf: Buffer | Uint8Array | null | undefined): number {
+  if (!buf?.length) return 0;
+  try {
+    const f = decodeFields(buf);
+    const sec = getVarint(f, 1, 0);
+    const nanos = getVarint(f, 2, 0);
+    if (!Number.isFinite(sec) || sec <= 0) return 0;
+    return sec * 1000 + Math.floor((Number.isFinite(nanos) && nanos > 0 ? nanos : 0) / 1e6);
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Decode a single `RobinService/ListConversations` protobuf response page.
+ * Verified wire fields:
+ *   top.1 (repeated msg): conversation entry
+ *     f1 = cid, f2 = title, f6 = updated Timestamp, f7 = { f1: statusCode },
+ *     f12 = flags, f15 = is_agent_chat (1 on Janus/Remy agent sessions), f16 = latest responseId (rc_...)
+ *   top.2 (string): next_page_token
+ */
+export function decodeListConversationsPage(payload: Buffer | Uint8Array | null | undefined): DecodedConversationListPage {
+  if (!payload?.length) return { items: [], nextPageToken: '' };
+  const top = decodeFields(payload);
+  const nextPageToken = getString(top, 2);
+  const items: DecodedConversationListItem[] = [];
+  for (const entry of getFields(top, 1)) {
+    if (entry.wireType !== WT_LEN) continue;
+    try {
+      const ef = decodeFields(entry.value);
+      const cid = getString(ef, 1).trim();
+      if (!cid) continue;
+      const title = getString(ef, 2);
+      const updatedAtMs = decodeTimestampMs(getBytes(ef, 6));
+      const f7Buf = getBytes(ef, 7);
+      const statusCode = f7Buf ? getVarint(decodeFields(f7Buf), 1, 0) : 0;
+      const flags12 = getVarint(ef, 12, 0);
+      const isAgentChat = getVarint(ef, 15, 0) === 1;
+      const responseId = getString(ef, 16);
+      items.push({
+        cid,
+        title,
+        updatedAtMs,
+        responseId,
+        isAgentChat,
+        statusCode,
+        flags12,
+      });
+    } catch {}
+  }
+  return { items, nextPageToken };
+}
+
+/**
+ * Decode a `RobinService/ListConversationTurns` protobuf response (newest turn first).
+ * Verified wire fields per turn (top.1):
+ *   f1 = ConversationIdentifiers { f1: cid, f2: requestId }
+ *   f3 = UserQuery/metadata { f8: DeviceRef { f1: deviceId, f2: deviceHost } }
+ *   f4 = ModelResponseWrapper { f1: ModelResponse { f1: responseId, f19: completeness (1=in_progress, 2=complete) } }
+ */
+export function decodeListConversationTurnsResponse(payload: Buffer | Uint8Array | null | undefined): DecodedConversationTurnSummary[] {
+  if (!payload?.length) return [];
+  const top = decodeFields(payload);
+  const turns: DecodedConversationTurnSummary[] = [];
+  for (const entry of getFields(top, 1)) {
+    if (entry.wireType !== WT_LEN) continue;
+    try {
+      const tf = decodeFields(entry.value);
+      const idBuf = getBytes(tf, 1);
+      const idf = idBuf ? decodeFields(idBuf) : [];
+      const cid = getString(idf, 1);
+      const requestId = getString(idf, 2);
+      let deviceId = '';
+      let deviceHost = '';
+      const reqBuf = getBytes(tf, 3);
+      if (reqBuf) {
+        try {
+          const devBuf = getBytes(decodeFields(reqBuf), 8);
+          if (devBuf) {
+            const devf = decodeFields(devBuf);
+            deviceId = getString(devf, 1);
+            deviceHost = getString(devf, 2);
+          }
+        } catch {}
+      }
+      let responseId = '';
+      let completeness = 0;
+      const respBuf = getBytes(tf, 4);
+      if (respBuf) {
+        try {
+          const mrBuf = getBytes(decodeFields(respBuf), 1);
+          if (mrBuf) {
+            const mrf = decodeFields(mrBuf);
+            responseId = getString(mrf, 1);
+            completeness = getVarint(mrf, 19, 0);
+          }
+        } catch {}
+      }
+      turns.push({ cid, requestId, responseId, completeness, deviceId, deviceHost });
+    } catch {}
+  }
+  return turns;
+}
+
+/**
+ * Decode a `GeminiNotifyService/ListDevices` protobuf response.
+ * Verified wire fields:
+ *   top.1 (repeated msg): DeviceEntry { f2: DesktopDeviceInfo }
+ *   DesktopDeviceInfo: f1=host, f2=repeated tool_declarations, f3=repeated connected_folders,
+ *                      f5=last_registered_time Timestamp, f6=device_id, f8=enable_remote_command, f12=os_type
+ */
+export function decodeListDevicesResponse(payload: Buffer | Uint8Array | null | undefined): GemDeviceSummary[] {
+  if (!payload?.length) return [];
+  const top = decodeFields(payload);
+  const devices: GemDeviceSummary[] = [];
+  for (const entry of getFields(top, 1)) {
+    if (entry.wireType !== WT_LEN) continue;
+    try {
+      const outer = decodeFields(entry.value);
+      const outerLooksDirect = Boolean(getString(outer, 6) || getBytes(outer, 5));
+      const f2Entries = getFields(outer, 2);
+      const innerBuf = !outerLooksDirect && f2Entries.length === 1 && f2Entries[0].wireType === WT_LEN ? f2Entries[0].value : null;
+      let df = outer;
+      if (innerBuf && innerBuf.length > 0) {
+        try {
+          const candidate = decodeFields(innerBuf);
+          if (getString(candidate, 1) || getString(candidate, 6) || getBytes(candidate, 5)) {
+            df = candidate;
+          }
+        } catch {}
+      }
+      const host = getString(df, 1).trim();
+      const deviceId = getString(df, 6).trim();
+      const updatedAtMs = decodeTimestampMs(getBytes(df, 5));
+      const toolDeclCount = getFields(df, 2).length;
+      const connectedFolderCount = getFields(df, 3).length;
+      const enableRemoteCommand = getVarint(df, 8, 0) === 1;
+      const osType = getVarint(df, 12, 0);
+      if (!host && !deviceId) continue;
+      devices.push({
+        host: host || deviceId,
+        deviceId,
+        updatedAtMs,
+        toolDeclCount,
+        connectedFolderCount,
+        enableRemoteCommand,
+        ...(osType ? { osType } : {}),
+      });
+    } catch {}
+  }
+  devices.sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || a.host.localeCompare(b.host));
+  return devices;
+}
+
+async function runWithUnaryGrpcSession<T>(
+  opts: {
+    root: string;
+    account: string;
+    egressId?: string | null;
+    profileId?: string | null;
+    log?: GemLogFn | null;
+    unaryRpc?: GemUnaryRpcFn | null;
+  },
+  fn: (ctx: {
+    egressId: string | null | undefined;
+    exitIp: string;
+    reqMeta: Buffer;
+    rpc: GemUnaryRpcFn;
+  }) => Promise<T>,
+): Promise<T> {
+  if (typeof opts.unaryRpc === 'function') {
+    const reqMeta = buildRequestMetadata({
+      includeCaps: true,
+      timeZone: 'America/Los_Angeles',
+      languageCode: 'en-US',
+    });
+    return fn({
+      egressId: opts.egressId ?? null,
+      exitIp: '',
+      reqMeta,
+      rpc: opts.unaryRpc,
+    });
+  }
+  const rawAuth = readGemAuth(opts.root, opts.account);
+  if (!rawAuth) throw new Error(`No gem auth for ${opts.account}`);
+  const auth = ensureAccountIdentity(opts.root, opts.account, rawAuth);
+  const effEgress = opts.egressId || auth.egressId;
+  const effProfile = opts.profileId || auth.profileId;
+  const egress = await openLockedEgress(opts.root, effEgress, { profileId: effProfile, log: opts.log, watch: false });
+  let h2: ManagedHttp2Session | null = null;
+  try {
+    let tokenState = await getAccessToken({ root: opts.root, account: opts.account, egressId: effEgress, egress, forceRefresh: false });
+    h2 = await connectH2ViaProxy(egress, ROBIN_HOST, 20000, { keepalive: false });
+    const reqMeta = buildRequestMetadata({
+      includeCaps: true,
+      timeZone: egress.timezone,
+      languageCode: 'en-US',
+      clientInstanceId: auth.clientInstanceId,
+    });
+    const rpc: GemUnaryRpcFn = async ({ path, payload, timeoutMs = 20000 }) => {
+      if (!h2 || !h2.isUsable?.()) {
+        try { h2?.destroy(); } catch {}
+        h2 = await connectH2ViaProxy(egress, ROBIN_HOST, 20000, { keepalive: false });
+      }
+      let res = await unaryGrpc(h2, { path, payload, accessToken: tokenState.accessToken, timeoutMs });
+      if (res.grpcStatus === 16) {
+        tokenState = await getAccessToken({ root: opts.root, account: opts.account, egressId: effEgress, egress, forceRefresh: true });
+        if (!h2 || !h2.isUsable?.()) {
+          try { h2?.destroy(); } catch {}
+          h2 = await connectH2ViaProxy(egress, ROBIN_HOST, 20000, { keepalive: false });
+        }
+        res = await unaryGrpc(h2, { path, payload, accessToken: tokenState.accessToken, timeoutMs });
+      }
+      return res;
+    };
+    return await fn({ egressId: effEgress, exitIp: egress.ip, reqMeta, rpc });
+  } finally {
+    try { h2?.destroy(); } catch {}
+    egress.close();
+  }
+}
+
+/**
+ * Read-only cross-device conversation summary via `RobinService/ListConversations`
+ * (covering both Janus agent/task conversations via `f3={f5:1}` and standard chat conversations),
+ * with optional bounded `RobinService/ListConversationTurns` (`completeness === 1`) verification
+ * for recently updated candidates.
+ */
+export async function listGemConversations({
+  root,
+  account,
+  egressId = null,
+  profileId = null,
+  pageSize = DEFAULT_LIST_CONVERSATIONS_PAGE_SIZE,
+  maxPages = DEFAULT_LIST_CONVERSATIONS_MAX_PAGES,
+  limit = DEFAULT_LIST_CONVERSATIONS_LIMIT,
+  recentWindowMs = DEFAULT_RECENT_ACTIVE_WINDOW_MS,
+  includeActiveCheck = true,
+  activeCheckLimit = DEFAULT_ACTIVE_CHECK_LIMIT,
+  activeCheckConcurrency = DEFAULT_ACTIVE_CHECK_CONCURRENCY,
+  activeCheckWindowMs,
+  includeChatConversations = true,
+  nowMs,
+  log = null,
+  unaryRpc = null,
+}: ListGemConversationsOptions): Promise<ListGemConversationsResult> {
+  const effPageSize = Math.max(1, Math.min(100, Math.trunc(Number(pageSize) || DEFAULT_LIST_CONVERSATIONS_PAGE_SIZE)));
+  const effMaxPages = Math.max(1, Math.min(50, Math.trunc(Number(maxPages) || DEFAULT_LIST_CONVERSATIONS_MAX_PAGES)));
+  const effLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || DEFAULT_LIST_CONVERSATIONS_LIMIT)));
+  const effRecentWindowMs = Math.max(1000, Math.trunc(Number(recentWindowMs) || DEFAULT_RECENT_ACTIVE_WINDOW_MS));
+  const effActiveWindowMs = Math.max(1000, Math.trunc(Number(activeCheckWindowMs) || effRecentWindowMs));
+  const effActiveCheckLimit = Math.max(0, Math.min(50, Math.trunc(Number(activeCheckLimit ?? DEFAULT_ACTIVE_CHECK_LIMIT))));
+  const effConcurrency = Math.max(1, Math.min(8, Math.trunc(Number(activeCheckConcurrency) || DEFAULT_ACTIVE_CHECK_CONCURRENCY)));
+
+  return runWithUnaryGrpcSession(
+    { root, account, egressId, profileId, log, unaryRpc },
+    async ({ egressId: effEgress, exitIp, reqMeta, rpc }) => {
+      const fetchView = async (agentOnly: boolean): Promise<{ items: DecodedConversationListItem[]; truncated: boolean }> => {
+        const collected: DecodedConversationListItem[] = [];
+        let pageToken = '';
+        let truncated = false;
+        const seenTokens = new Set<string>();
+        for (let page = 0; page < effMaxPages; page++) {
+          const payload = encodeMessage([
+            fieldVarint(1, effPageSize),
+            pageToken ? fieldString(2, pageToken) : null,
+            agentOnly ? fieldMessage(3, [fieldVarint(5, 1)]) : null,
+            fieldMessage(4, reqMeta),
+          ]);
+          const res = await rpc({
+            path: '/assistant.mobile.robin.RobinService/ListConversations',
+            payload,
+            timeoutMs: 20000,
+          });
+          if (res.grpcStatus !== 0) {
+            throw new Error(`ListConversations gRPC ${res.grpcStatus}: ${res.grpcMessage || 'failed'}`);
+          }
+          const decoded = decodeListConversationsPage(res.payload);
+          for (const item of decoded.items) {
+            collected.push(agentOnly ? { ...item, isAgentChat: true } : item);
+          }
+          if (!decoded.nextPageToken) {
+            pageToken = '';
+            break;
+          }
+          if (seenTokens.has(decoded.nextPageToken)) {
+            truncated = true;
+            break;
+          }
+          seenTokens.add(decoded.nextPageToken);
+          pageToken = decoded.nextPageToken;
+          if (page + 1 >= effMaxPages) {
+            truncated = true;
+          }
+        }
+        return { items: collected, truncated };
+      };
+
+      const agentView = await fetchView(true);
+      const chatView = includeChatConversations ? await fetchView(false) : { items: [], truncated: false };
+
+      const byCid = new Map<string, DecodedConversationListItem>();
+      let agentCount = 0;
+      for (const item of agentView.items) {
+        if (!byCid.has(item.cid)) {
+          byCid.set(item.cid, item);
+          agentCount++;
+        }
+      }
+      let chatCount = 0;
+      for (const item of chatView.items) {
+        if (!byCid.has(item.cid)) {
+          byCid.set(item.cid, item);
+          chatCount++;
+        }
+      }
+
+      const now = typeof nowMs === 'number' && Number.isFinite(nowMs) ? nowMs : Date.now();
+      const sorted = [...byCid.values()].sort((a, b) => (b.updatedAtMs - a.updatedAtMs) || a.cid.localeCompare(b.cid));
+
+      const summaries: GemConversationSummary[] = sorted.map((item) => {
+        const isRecent = item.updatedAtMs > 0 && now - item.updatedAtMs <= effRecentWindowMs;
+        return {
+          cid: item.cid,
+          title: item.title,
+          updatedAtMs: item.updatedAtMs,
+          status: isRecent ? 'recent' : 'idle',
+          responseId: item.responseId,
+          isAgentChat: item.isAgentChat,
+        };
+      });
+
+      const recentActiveCount = summaries.filter((s) => s.updatedAtMs > 0 && now - s.updatedAtMs <= effRecentWindowMs).length;
+
+      let activeCount = recentActiveCount;
+      let activeCheckMethod: GemActiveCheckMethod = 'recent_updated_window';
+      let activeCheckedCount = 0;
+      let activeCandidateCount = 0;
+
+      if (includeActiveCheck) {
+        const candidates = summaries.filter((s) => s.updatedAtMs > 0 && now - s.updatedAtMs <= effActiveWindowMs);
+        activeCandidateCount = candidates.length;
+        const toCheck = candidates.slice(0, effActiveCheckLimit);
+        activeCount = 0;
+        let hadError = false;
+        let cursor = 0;
+
+        const worker = async (): Promise<void> => {
+          while (cursor < toCheck.length) {
+            const idx = cursor++;
+            const target = toCheck[idx];
+            try {
+              const payload = encodeMessage([
+                fieldString(1, target.cid),
+                fieldVarint(2, 1),
+                fieldMessage(4, reqMeta),
+              ]);
+              const res = await rpc({
+                path: '/assistant.mobile.robin.RobinService/ListConversationTurns',
+                payload,
+                timeoutMs: 12000,
+              });
+              if (res.grpcStatus !== 0) {
+                hadError = true;
+                continue;
+              }
+              const turns = decodeListConversationTurnsResponse(res.payload);
+              const latest = turns[0];
+              if (!latest) {
+                hadError = true;
+                continue;
+              }
+              activeCheckedCount++;
+              if (latest.requestId) target.requestId = latest.requestId;
+              if (latest.responseId && !target.responseId) target.responseId = latest.responseId;
+              if (latest.deviceHost) target.deviceHost = latest.deviceHost;
+              target.completeness = latest.completeness;
+              if (latest.completeness === 1) {
+                target.status = 'in_progress';
+                activeCount++;
+              } else {
+                target.status = 'complete';
+              }
+            } catch {
+              hadError = true;
+            }
+          }
+        };
+
+        const workerCount = Math.min(effConcurrency, toCheck.length);
+        if (workerCount > 0) {
+          await Promise.all(Array.from({ length: workerCount }, () => worker()));
+        }
+
+        activeCheckMethod =
+          !hadError && activeCheckedCount === activeCandidateCount
+            ? 'list_conversation_turns_completeness'
+            : 'list_conversation_turns_completeness_partial';
+      }
+
+      return {
+        ok: true,
+        account,
+        egressId: effEgress,
+        exitIp,
+        totalCount: summaries.length,
+        agentCount,
+        chatCount,
+        truncated: agentView.truncated || chatView.truncated,
+        activeCount,
+        activeCheckMethod,
+        activeCheckedCount,
+        activeCandidateCount,
+        recentActiveCount,
+        recentWindowMs: effRecentWindowMs,
+        sessions: summaries.slice(0, effLimit),
+      };
+    },
+  );
+}
+
+/**
+ * Read-only list of registered Janus devices via `GeminiNotifyService/ListDevices`
+ * strictly through the account's locked egress.
+ */
+export async function listGemDevices({
+  root,
+  account,
+  egressId = null,
+  profileId = null,
+  log = null,
+  unaryRpc = null,
+}: ListGemDevicesOptions): Promise<ListGemDevicesResult> {
+  return runWithUnaryGrpcSession(
+    { root, account, egressId, profileId, log, unaryRpc },
+    async ({ egressId: effEgress, exitIp, reqMeta, rpc }) => {
+      const res = await rpc({
+        path: '/assistant.mobile.robin.notify.GeminiNotifyService/ListDevices',
+        payload: encodeMessage([fieldMessage(1, reqMeta)]),
+        timeoutMs: 20000,
+      });
+      if (res.grpcStatus !== 0) {
+        throw new Error(`ListDevices gRPC ${res.grpcStatus}: ${res.grpcMessage || 'failed'}`);
+      }
+      const devices = decodeListDevicesResponse(res.payload);
+      return {
+        ok: true,
+        account,
+        egressId: effEgress,
+        exitIp,
+        deviceCount: devices.length,
+        devices,
+      };
+    },
+  );
 }
 
 /**
