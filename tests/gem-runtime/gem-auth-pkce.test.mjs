@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   activeAccountPath,
+  buildOpenUrlSpawnSpec,
   clearActiveAccount,
   gemAuthPath,
   listGemAccounts,
@@ -416,6 +417,43 @@ describe('gem-auth.ts & gem-cli.ts: active-account.json and auth list/use/remove
       assert.equal(pkceCalledWith.noBrowser, true);
     } finally {
       rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('buildOpenUrlSpawnSpec cross-platform browser launch safety', () => {
+  it('uses powershell.exe with HACHIMI_OPEN_URL env on win32 to avoid cmd.exe & truncation', () => {
+    const oauthUrl =
+      'https://accounts.google.com/o/oauth2/v2/auth?client_id=test-client.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A49152&response_type=code&scope=openid%20email&state=st_abc123&code_challenge=cc_xyz789&code_challenge_method=S256';
+    const winSpec = buildOpenUrlSpawnSpec(oauthUrl, 'win32');
+    assert.equal(winSpec.command, 'powershell.exe');
+    assert.notEqual(winSpec.command.toLowerCase(), 'cmd');
+    assert.deepEqual(winSpec.args, [
+      '-NoProfile',
+      '-NonInteractive',
+      '-WindowStyle',
+      'Hidden',
+      '-Command',
+      'Start-Process -FilePath $env:HACHIMI_OPEN_URL',
+    ]);
+    assert.equal(winSpec.env?.HACHIMI_OPEN_URL, oauthUrl);
+    assert.ok(winSpec.env?.HACHIMI_OPEN_URL.includes('&response_type=code'));
+    assert.ok(winSpec.env?.HACHIMI_OPEN_URL.includes('&code_challenge=cc_xyz789'));
+
+    const macSpec = buildOpenUrlSpawnSpec(oauthUrl, 'darwin');
+    assert.equal(macSpec.command, 'open');
+    assert.deepEqual(macSpec.args, [oauthUrl]);
+
+    const linuxSpec = buildOpenUrlSpawnSpec(oauthUrl, 'linux');
+    assert.equal(linuxSpec.command, 'xdg-open');
+    assert.deepEqual(linuxSpec.args, [oauthUrl]);
+  });
+
+  it('rejects non-http(s) URLs across platforms', () => {
+    for (const bad of ['file:///C:/Windows/calc.exe', 'javascript:alert(1)', 'cmd.exe /c whoami', '']) {
+      assert.throws(() => buildOpenUrlSpawnSpec(bad, 'win32'), /non-http\(s\)/i);
+      assert.throws(() => buildOpenUrlSpawnSpec(bad, 'darwin'), /non-http\(s\)/i);
+      assert.throws(() => buildOpenUrlSpawnSpec(bad, 'linux'), /non-http\(s\)/i);
     }
   });
 });

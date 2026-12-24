@@ -529,15 +529,51 @@ async function postTokenForm(
   throw lastErr || new Error('OAuth token exchange failed');
 }
 
-function defaultOpenUrl(url: string): void {
-  let child;
-  if (process.platform === 'darwin') {
-    child = spawn('open', [url], { detached: true, stdio: 'ignore' });
-  } else if (process.platform === 'win32') {
-    child = spawn('cmd', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' });
-  } else {
-    child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+export interface OpenUrlSpawnSpec {
+  command: string;
+  args: string[];
+  env?: NodeJS.ProcessEnv;
+}
+
+/**
+ * Build a platform-specific browser launch specification without passing raw URLs through `cmd.exe`
+ * (which splits on `&` and corrupts multi-parameter OAuth URLs on Windows).
+ */
+export function buildOpenUrlSpawnSpec(
+  url: string,
+  platform: NodeJS.Platform = process.platform,
+): OpenUrlSpawnSpec {
+  const trimmed = String(url || '').trim();
+  if (!/^https?:\/\//i.test(trimmed)) {
+    throw new Error(`Refusing to open non-http(s) URL: ${trimmed}`);
   }
+  if (platform === 'darwin') {
+    return { command: 'open', args: [trimmed] };
+  }
+  if (platform === 'win32') {
+    return {
+      command: 'powershell.exe',
+      args: [
+        '-NoProfile',
+        '-NonInteractive',
+        '-WindowStyle',
+        'Hidden',
+        '-Command',
+        'Start-Process -FilePath $env:HACHIMI_OPEN_URL',
+      ],
+      env: { ...process.env, HACHIMI_OPEN_URL: trimmed },
+    };
+  }
+  return { command: 'xdg-open', args: [trimmed] };
+}
+
+function defaultOpenUrl(url: string): void {
+  const spec = buildOpenUrlSpawnSpec(url, process.platform);
+  const child = spawn(spec.command, spec.args, {
+    detached: true,
+    stdio: 'ignore',
+    ...(spec.env ? { env: spec.env } : {}),
+  });
   child.on('error', () => {});
   child.unref();
 }
