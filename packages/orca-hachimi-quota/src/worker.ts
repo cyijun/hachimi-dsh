@@ -10,7 +10,9 @@ import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
   AccountPoolInfo,
+  AccountQuotaFetchStatus,
   AccountQuotaSnapshot,
+  AccountQuotaSummary,
   CloudActivitySnapshot,
   CloudDeviceInfo,
   ConfiguredEgressInfo,
@@ -31,6 +33,7 @@ const MIN_POLL_MINUTES = 1
 const MAX_POLL_MINUTES = 60
 const DEFAULT_MAX_CONCURRENT = 14
 const DEFAULT_LOGIN_TIMEOUT_MS = 180_000
+const MAX_POOL_QUOTA_CONCURRENCY = 2
 
 const VALID_EMAIL_RE = /^[^\s@\/\\\x00-\x1f\x7f]+@[^\s@\/\\\x00-\x1f\x7f]+\.[^\s@\/\\\x00-\x1f\x7f]+$/
 const VALID_EGRESS_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/
@@ -43,6 +46,7 @@ interface PersistedQuotaData {
   configuredEgresses?: ConfiguredEgressInfo[]
   cordisHardcodeWarning?: CordisHardcodeWarning | null
   loginFlow?: LoginFlowState | null
+  quotaByAccount?: Record<string, AccountQuotaSummary>
   cacheByAccount: Record<string, AccountQuotaSnapshot>
   cloudCacheByAccount: Record<string, CloudActivitySnapshot>
   pool: PoolStatusSnapshot | null
@@ -922,6 +926,78 @@ export function formatShortPercent(usedPercent: number): string {
   return `${Math.round(usedPercent)}%`
 }
 
+export function remainingPercentFromUsed(usedPercent: number | null | undefined): number | null {
+  if (usedPercent === null || usedPercent === undefined || !Number.isFinite(usedPercent)) return null
+  return Math.round(Math.max(0, Math.min(100, 100 - usedPercent)) * 10) / 10
+}
+
+export function buildQuotaSummaryFromSnapshot(
+  snap: AccountQuotaSnapshot,
+  prev?: AccountQuotaSummary | null
+): AccountQuotaSummary {
+  if (snap.ok) {
+    return {
+      account: snap.account,
+      status: 'ok',
+      fiveHourRemainingPercent: remainingPercentFromUsed(snap.fiveHour?.usedPercent),
+      sevenDayRemainingPercent: remainingPercentFromUsed(snap.sevenDay?.usedPercent),
+      fiveHourUsedPercent: snap.fiveHour ? snap.fiveHour.usedPercent : null,
+      sevenDayUsedPercent: snap.sevenDay ? snap.sevenDay.usedPercent : null,
+      fiveHourResetsAtMs: snap.fiveHour?.resetsAtMs ?? null,
+      sevenDayResetsAtMs: snap.sevenDay?.resetsAtMs ?? null,
+      updatedAtMs: snap.fetchedAtMs,
+      error: null
+    }
+  }
+  return {
+    account: snap.account,
+    status: 'error',
+    fiveHourRemainingPercent: prev?.fiveHourRemainingPercent ?? null,
+    sevenDayRemainingPercent: prev?.sevenDayRemainingPercent ?? null,
+    fiveHourUsedPercent: prev?.fiveHourUsedPercent ?? null,
+    sevenDayUsedPercent: prev?.sevenDayUsedPercent ?? null,
+    fiveHourResetsAtMs: prev?.fiveHourResetsAtMs ?? null,
+    sevenDayResetsAtMs: prev?.sevenDayResetsAtMs ?? null,
+    updatedAtMs: snap.fetchedAtMs,
+    error: snap.error || '查询余额失败'
+  }
+}
+
+export function makeLoadingQuotaSummary(
+  account: string,
+  prev?: AccountQuotaSummary | null
+): AccountQuotaSummary {
+  return {
+    account,
+    status: 'loading',
+    fiveHourRemainingPercent: prev?.fiveHourRemainingPercent ?? null,
+    sevenDayRemainingPercent: prev?.sevenDayRemainingPercent ?? null,
+    fiveHourUsedPercent: prev?.fiveHourUsedPercent ?? null,
+    sevenDayUsedPercent: prev?.sevenDayUsedPercent ?? null,
+    fiveHourResetsAtMs: prev?.fiveHourResetsAtMs ?? null,
+    sevenDayResetsAtMs: prev?.sevenDayResetsAtMs ?? null,
+    updatedAtMs: prev?.updatedAtMs ?? null,
+    error: null
+  }
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return
+  const concurrency = Math.max(1, Math.min(limit, items.length))
+  let nextIndex = 0
+  const runners = Array.from({ length: concurrency }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++
+      await worker(items[idx])
+    }
+  })
+  await Promise.all(runners)
+}
+
 export function buildStatusBarItem(state: QuotaState): {
   id: string
   text: string
@@ -957,6 +1033,15 @@ export function buildStatusBarItem(state: QuotaState): {
       : maxUsed >= 85
         ? 'warning'
         : 'neutral'
+
+  if (state.selectionMode === 'pool' && state.pool) {
+    return {
+      id: 'quota',
+      text: `Janus 池 ${state.pool.totalActiveLeases}/${state.pool.totalCapacity} · 5h ${h5 ? formatShortPercent(h5.usedPercent) : '—'}`,
+      tone,
+      tooltip: ''
+    }
+  }
 
   return {
     id: 'quota',
@@ -1110,6 +1195,30 @@ function readPersisted(raw: unknown): PersistedQuotaData {
       ? (rec.cordisHardcodeWarning as CordisHardcodeWarning)
       : null
   const loginFlow = readPersistedLoginFlow(rec.loginFlow)
+  const quotaByAccount: Record<string, AccountQuotaSummary> = {}
+  for (const [k, snap] of Object.entries(cacheByAccount)) {
+    quotaByAccount[k] = buildQuotaSummaryFromSnapshot(snap)
+  }
+  if (rec.quotaByAccount && typeof rec.quotaByAccount === 'object') {
+    const validStatuses: AccountQuotaFetchStatus[] = ['ok', 'loading', 'error']
+    for (const [key, value] of Object.entries(rec.quotaByAccount as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue
+      const q = value as Partial<AccountQuotaSummary>
+      if (typeof q.account !== 'string' || !q.status || !validStatuses.includes(q.status)) continue
+      quotaByAccount[key] = {
+        account: q.account,
+        status: q.status,
+        fiveHourRemainingPercent: toFiniteNumber(q.fiveHourRemainingPercent),
+        sevenDayRemainingPercent: toFiniteNumber(q.sevenDayRemainingPercent),
+        fiveHourUsedPercent: toFiniteNumber(q.fiveHourUsedPercent),
+        sevenDayUsedPercent: toFiniteNumber(q.sevenDayUsedPercent),
+        fiveHourResetsAtMs: toFiniteNumber(q.fiveHourResetsAtMs),
+        sevenDayResetsAtMs: toFiniteNumber(q.sevenDayResetsAtMs),
+        updatedAtMs: toFiniteNumber(q.updatedAtMs),
+        error: toOptionalString(q.error)
+      }
+    }
+  }
 
   return {
     selectedAccount,
@@ -1119,6 +1228,7 @@ function readPersisted(raw: unknown): PersistedQuotaData {
     ...(configuredEgresses ? { configuredEgresses } : {}),
     ...(cordisHardcodeWarning ? { cordisHardcodeWarning } : {}),
     ...(loginFlow ? { loginFlow } : {}),
+    ...(Object.keys(quotaByAccount).length > 0 ? { quotaByAccount } : {}),
     cacheByAccount,
     cloudCacheByAccount,
     pool
@@ -1184,6 +1294,10 @@ function cloneState(state: QuotaState): QuotaState {
   for (const [k, v] of Object.entries(state.egressConflicts)) {
     egressConflicts[k] = [...v]
   }
+  const quotaByAccount: Record<string, AccountQuotaSummary> = {}
+  for (const [k, v] of Object.entries(state.quotaByAccount)) {
+    quotaByAccount[k] = { ...v }
+  }
   return {
     ...state,
     enabledAccounts: [...state.enabledAccounts],
@@ -1194,6 +1308,7 @@ function cloneState(state: QuotaState): QuotaState {
       : null,
     loginFlow: { ...state.loginFlow },
     accounts: state.accounts.map((a) => ({ ...a })),
+    quotaByAccount,
     cacheByAccount: { ...state.cacheByAccount },
     snapshot: state.snapshot ? { ...state.snapshot } : null,
     cloudActivity: cloneCloudActivity(state.cloudActivity),
@@ -1248,6 +1363,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     loginFlow: createIdleLoginFlow(),
     accounts: [],
     snapshot: null,
+    quotaByAccount: {},
     cacheByAccount: {},
     cloudActivity: null,
     cloudCacheByAccount: {},
@@ -1520,49 +1636,109 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     return normalizeCloudActivity(targetAccount, rawSessions, sessErr, rawDevices, devErr, now())
   }
 
-  async function fetchQuotaForSelected(targetAccount: string, seq: number): Promise<void> {
-    const cfg = await readConfig()
-    const [quotaSettled, cloudSettled] = await Promise.allSettled([
-      runCli(['quota', '--account', targetAccount, '--json'], {
+  function resolveQuotaPollTargets(explicitTargets?: string[] | null): string[] {
+    if (explicitTargets) {
+      return [...new Set(explicitTargets.filter((a) => typeof a === 'string' && a.trim().length > 0))]
+    }
+    if (state.selectionMode === 'pool') {
+      const known = new Set(state.accounts.map((a) => a.account))
+      let rawList: string[] = []
+      if (state.pool && Array.isArray(state.pool.enabledAccounts) && state.pool.enabledAccounts.length > 0) {
+        rawList = state.pool.enabledAccounts
+      } else if (state.enabledAccounts.length > 0) {
+        rawList = state.enabledAccounts
+      } else if (state.pool) {
+        rawList = Object.values(state.pool.accountsByEmail)
+          .filter((a) => a.enabled && a.eligible)
+          .map((a) => a.account)
+      } else if (state.selectedAccount) {
+        rawList = [state.selectedAccount]
+      }
+      const deduped: string[] = []
+      const seen = new Set<string>()
+      for (const acct of rawList) {
+        if (!acct || seen.has(acct)) continue
+        if (known.size > 0 && !known.has(acct)) continue
+        seen.add(acct)
+        deduped.push(acct)
+      }
+      // Prioritize the currently inspected account first when it is part of the enabled pool.
+      if (state.selectedAccount && seen.has(state.selectedAccount)) {
+        return [state.selectedAccount, ...deduped.filter((a) => a !== state.selectedAccount)]
+      }
+      return deduped
+    }
+    return state.selectedAccount ? [state.selectedAccount] : []
+  }
+
+  async function fetchSingleAccountQuota(
+    targetAccount: string,
+    cfg: { gemCliPath: string; hachimiRoot: string | null },
+    seq: number,
+    options: { checkSelectedAccount?: boolean } = {}
+  ): Promise<AccountQuotaSnapshot | null> {
+    let res: CliRunnerResult
+    try {
+      res = await runCli(['quota', '--account', targetAccount, '--json'], {
         timeoutMs: 45_000,
         gemCliPath: cfg.gemCliPath,
         hachimiRoot: cfg.hachimiRoot
-      }),
-      fetchCloudActivityForSelected(targetAccount, cfg)
-    ])
-    // Discard stale responses if the user switched accounts or started a newer poll.
-    if (disposed || seq !== requestSeq || state.selectedAccount !== targetAccount) {
-      return
+      })
+    } catch (err) {
+      res = {
+        code: 1,
+        stdout: '',
+        stderr: err instanceof Error ? err.message : String(err)
+      }
     }
+    if (disposed || seq !== requestSeq) return null
+    if (options.checkSelectedAccount && state.selectedAccount !== targetAccount) return null
 
-    const res: CliRunnerResult =
-      quotaSettled.status === 'fulfilled'
-        ? quotaSettled.value
-        : {
-            code: 1,
-            stdout: '',
-            stderr: quotaSettled.reason instanceof Error ? quotaSettled.reason.message : String(quotaSettled.reason)
-          }
     const parsed = parseJsonSafe<RawQuotaOutput>(res.stdout)
     const fallbackErr =
       res.stderr.trim() || (res.code !== 0 ? `quota exited with code ${res.code}` : null)
     const snapshot = normalizeQuotaOutput(targetAccount, parsed, fallbackErr, now())
+    const prevSummary = state.quotaByAccount[targetAccount] ?? null
+    state.quotaByAccount[targetAccount] = buildQuotaSummaryFromSnapshot(snapshot, prevSummary)
+
     if (snapshot.ok) {
       state.cacheByAccount[targetAccount] = snapshot
-      state.snapshot = snapshot
-      state.lastError = null
-    } else {
-      // Preserve last good snapshot for readability while surfacing the fresh error.
+      if (state.selectedAccount === targetAccount) {
+        state.snapshot = snapshot
+        state.lastError = null
+      }
+    } else if (state.selectedAccount === targetAccount) {
       state.lastError = snapshot.error
       if (!state.snapshot || state.snapshot.account !== targetAccount) {
         state.snapshot = snapshot
       }
     }
+    return snapshot
+  }
+
+  async function fetchQuotaAndCloudBatch(
+    quotaTargets: string[],
+    cloudAccount: string | null,
+    seq: number
+  ): Promise<void> {
+    const cfg = await readConfig()
+    const checkSelected = state.selectionMode === 'single' && quotaTargets.length === 1
+    const cloudPromise = cloudAccount
+      ? fetchCloudActivityForSelected(cloudAccount, cfg).catch(() => null)
+      : Promise.resolve(null)
+
+    const quotaPromise = runWithConcurrency(quotaTargets, MAX_POOL_QUOTA_CONCURRENCY, async (acct) => {
+      await fetchSingleAccountQuota(acct, cfg, seq, { checkSelectedAccount: checkSelected })
+    })
+
+    const [, cloud] = await Promise.all([quotaPromise, cloudPromise])
+    if (disposed || seq !== requestSeq) {
+      return
+    }
 
     // Cloud sessions/devices degrade completely independently and NEVER break quota display.
-    if (cloudSettled.status === 'fulfilled') {
-      const cloud = cloudSettled.value
-      const prevCloud = state.cloudCacheByAccount[targetAccount] ?? null
+    if (cloud && cloudAccount && state.selectedAccount === cloudAccount) {
+      const prevCloud = state.cloudCacheByAccount[cloudAccount] ?? null
       const merged: CloudActivitySnapshot = {
         ...cloud,
         ...(!cloud.sessionsOk && prevCloud?.sessionsOk
@@ -1587,13 +1763,15 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
             }
           : {})
       }
-      state.cloudCacheByAccount[targetAccount] = merged
+      state.cloudCacheByAccount[cloudAccount] = merged
       state.cloudActivity = merged
     }
     await persist()
   }
 
-  async function refreshSelected(options: { reloadAccounts?: boolean } = {}): Promise<QuotaState> {
+  async function refreshSelected(
+    options: { reloadAccounts?: boolean; quotaTargetsOverride?: string[] | null } = {}
+  ): Promise<QuotaState> {
     await ensureInitialized()
     const cfg = await readConfig()
     if (cfg.pollIntervalMinutes !== state.pollIntervalMinutes) {
@@ -1628,8 +1806,9 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       state.cordisHardcodeWarning = detectCordisHardcodeWarning(cordisPatchPath)
     }
 
-    const targetAccount = state.selectedAccount
-    if (!targetAccount) {
+    const quotaTargets = resolveQuotaPollTargets(options.quotaTargetsOverride)
+    const cloudAccount = state.selectedAccount
+    if (quotaTargets.length === 0 && !cloudAccount) {
       state.snapshot = null
       state.cloudActivity = null
       state.refreshing = false
@@ -1638,17 +1817,21 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       return cloneState(state)
     }
 
-    if (inflightQuotaPromise && inflightQuotaAccount === targetAccount) {
+    const batchKey = `${state.selectionMode}:${cloudAccount ?? ''}:${quotaTargets.join(',')}`
+    if (inflightQuotaPromise && inflightQuotaAccount === batchKey) {
       await inflightQuotaPromise
       return cloneState(state)
     }
 
     const seq = ++requestSeq
-    inflightQuotaAccount = targetAccount
+    inflightQuotaAccount = batchKey
     state.refreshing = true
+    for (const acct of quotaTargets) {
+      state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, state.quotaByAccount[acct])
+    }
     emitState()
 
-    const job = fetchQuotaForSelected(targetAccount, seq).finally(() => {
+    const job = fetchQuotaAndCloudBatch(quotaTargets, cloudAccount, seq).finally(() => {
       if (seq === requestSeq) {
         state.refreshing = false
         inflightQuotaAccount = null
@@ -1788,6 +1971,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       return cloneState(state)
     }
 
+    const prevEnabledSet = new Set(state.selectionMode === 'pool' ? state.enabledAccounts : [])
     const updatedPool =
       (parsed?.status ? normalizePoolStatus(parsed.status, now()) : null) ??
       (await loadPoolStatusFromCli(cfg))
@@ -1804,12 +1988,28 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     state.lastError = null
     syncDerivedPoolState()
     await persist()
+
+    // Backfill quota ONLY for newly checked or uncached enabled pool accounts (zero sessions/devices calls, zero unchecked account calls).
+    const accountsToBackfill = state.enabledAccounts.filter(
+      (acct) => !prevEnabledSet.has(acct) || state.quotaByAccount[acct]?.status !== 'ok'
+    )
+    if (accountsToBackfill.length > 0) {
+      const seq = ++requestSeq
+      for (const acct of accountsToBackfill) {
+        state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, state.quotaByAccount[acct])
+      }
+      emitState()
+      await runWithConcurrency(accountsToBackfill, MAX_POOL_QUOTA_CONCURRENCY, async (acct) => {
+        await fetchSingleAccountQuota(acct, cfg, seq)
+      })
+      await persist()
+    }
     emitState()
     return cloneState(state)
   }
 
   /**
-   * Inspect a single account in the details view and poll ONLY that account,
+   * Inspect a single account in the details view and poll ONLY that account (quota + sessions/devices),
    * without changing pool selection or active-account.json.
    */
   async function inspectAccount(accountInput: string): Promise<QuotaState> {
@@ -1840,7 +2040,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     await persist()
     emitState()
 
-    return refreshSelected({ reloadAccounts: false })
+    return refreshSelected({ reloadAccounts: false, quotaTargetsOverride: [target] })
   }
 
   function cleanupActiveLogin(): void {
@@ -2093,6 +2293,12 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
         const stored = readPersisted(await orca.storage.get(STORAGE_STATE_KEY))
         state.selectedAccount = stored.selectedAccount
         state.cacheByAccount = stored.cacheByAccount
+        state.quotaByAccount = stored.quotaByAccount ? { ...stored.quotaByAccount } : {}
+        for (const [k, snap] of Object.entries(stored.cacheByAccount)) {
+          if (!state.quotaByAccount[k]) {
+            state.quotaByAccount[k] = buildQuotaSummaryFromSnapshot(snap)
+          }
+        }
         state.cloudCacheByAccount = stored.cloudCacheByAccount
         state.pool = stored.pool
         if (stored.accounts) state.accounts = stored.accounts

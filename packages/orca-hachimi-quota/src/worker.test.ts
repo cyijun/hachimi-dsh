@@ -86,10 +86,11 @@ function makeFakeLoginChild() {
   }
 }
 
-test('only polls the active/selected account, loads pure-local pool concurrency, and switches cleanly to single mode', async () => {
+test('single mode polls ONLY 1 account (zero extra requests); pool mode polls quota for all enabled accounts (skipping unchecked) while sessions/devices stay on inspected account only', async () => {
   const calls: string[][] = []
   let active = 'a@example.com'
-  let poolMode: 'single' | 'pool' = 'pool'
+  let poolMode: 'single' | 'pool' = 'single'
+  let enabledAccounts: string[] | null = ['a@example.com', 'b@example.com']
 
   const runCli: CliRunner = async (args) => {
     calls.push(args)
@@ -99,7 +100,8 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
         stderr: '',
         stdout: JSON.stringify([
           { account: 'a@example.com', egressId: 'us-agy', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'a@example.com' },
-          { account: 'b@example.com', egressId: 'jp-8765', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'b@example.com' }
+          { account: 'b@example.com', egressId: 'jp-8765', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'b@example.com' },
+          { account: 'c@example.com', egressId: 'us-agy', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'c@example.com' }
         ])
       }
     }
@@ -110,7 +112,8 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
         stdout: JSON.stringify({
           mode: poolMode,
           defaultMaxConcurrent: 14,
-          enabledAccounts: ['a@example.com', 'b@example.com'],
+          requireIndependentEgress: false,
+          enabledAccounts,
           configuredEgresses: [
             { egressId: 'us-agy', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'US', country: 'US', region: 'US', tz: 'America/Los_Angeles', isDefault: true },
             { egressId: 'jp-8765', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'JP', country: 'JP', region: 'JP', tz: 'Asia/Tokyo', isDefault: false }
@@ -150,6 +153,21 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
               cooldownUntil: 1798050045000,
               cooldownRemainingMs: 45000,
               cooldownReason: 'RESOURCE_EXHAUSTED'
+            },
+            {
+              account: 'c@example.com',
+              enabled: false,
+              eligible: false,
+              ineligibleReasons: ['disabled in pool config'],
+              egressId: 'us-agy',
+              endpoint: '198.51.100.1:8001',
+              expectedIp: '203.0.113.1',
+              independentEgress: { ok: true, reason: null },
+              activeLeases: 0,
+              maxConcurrent: 14,
+              cooldownUntil: null,
+              cooldownRemainingMs: 0,
+              cooldownReason: null
             }
           ]
         })
@@ -165,7 +183,8 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
           status: {
             mode: 'single',
             defaultMaxConcurrent: 14,
-            enabledAccounts: ['a@example.com', 'b@example.com'],
+            requireIndependentEgress: false,
+            enabledAccounts,
             configuredEgresses: [],
             totalActiveLeases: 5,
             totalCapacity: 28,
@@ -189,7 +208,7 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
         stdout: JSON.stringify({
           ok: true,
           account: target,
-          egressId: target === 'a@example.com' ? 'us-agy' : 'jp-8765',
+          egressId: target === 'b@example.com' ? 'jp-8765' : 'us-agy',
           exitIp: '203.0.113.1',
           tierName: 'Ultra',
           pools: [
@@ -255,40 +274,55 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
     cordisPatchPath: null
   })
 
+  // 1. Single mode startup: strictly polls ONLY a@example.com (zero extra requests!)
   await ctrl.start()
   const state1 = await ctrl.getState()
   assert.equal(state1.selectedAccount, 'a@example.com')
-  assert.equal(state1.selectionMode, 'pool')
-  assert.deepEqual(state1.enabledAccounts, ['a@example.com', 'b@example.com'])
-  assert.equal(state1.configuredEgresses.length, 2)
-  assert.equal(state1.snapshot?.fiveHour?.usedPercent, 12)
-  assert.equal(state1.cloudActivity?.totalCount, 275)
-
-  // Verify b@example.com was NEVER polled on startup even in pool mode!
-  assert.deepEqual(calls.filter((c) => c[0] === 'quota'), [['quota', '--account', 'a@example.com', '--json']])
+  assert.equal(state1.selectionMode, 'single')
+  assert.equal(state1.quotaByAccount['a@example.com']?.status, 'ok')
+  assert.equal(state1.quotaByAccount['a@example.com']?.fiveHourRemainingPercent, 88)
+  assert.equal(state1.quotaByAccount['a@example.com']?.sevenDayRemainingPercent, 95)
+  assert.equal(state1.quotaByAccount['b@example.com'], undefined)
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com'])
   assert.deepEqual(calls.filter((c) => c[0] === 'sessions').map((c) => c[2]), ['a@example.com'])
   assert.deepEqual(calls.filter((c) => c[0] === 'devices').map((c) => c[2]), ['a@example.com'])
 
-  // reloadAccountsOnly is 100% local
+  // 2. reloadAccountsOnly is 100% local (zero network requests)
   await ctrl.reloadAccountsOnly()
   assert.equal(calls.filter((c) => c[0] === 'quota').length, 1)
 
-  // Switch to single account b@example.com -> calls auth use + pool disable
+  // 3. Switch to single account b@example.com -> calls auth use + pool disable, polls ONLY b@example.com
   const state2 = await ctrl.setSingleAccount('b@example.com')
   assert.equal(active, 'b@example.com')
-  assert.equal(poolMode, 'single')
   assert.equal(state2.selectionMode, 'single')
   assert.equal(state2.selectedAccount, 'b@example.com')
-  assert.equal(state2.snapshot?.fiveHour?.usedPercent, 88)
+  assert.equal(state2.quotaByAccount['b@example.com']?.fiveHourRemainingPercent, 12)
+  assert.equal(state2.quotaByAccount['b@example.com']?.sevenDayRemainingPercent, 59)
   assert.ok(calls.some((c) => c[0] === 'pool' && c[1] === 'disable'))
-
-  // Manual refresh only polls b@example.com
-  await ctrl.refreshSelected({ reloadAccounts: true })
-  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com', 'b@example.com'])
 
   const item = buildStatusBarItem(state2)
   assert.equal(item.tone, 'warning')
   assert.equal(item.tooltip, '')
+  assert.ok(item.text.includes('88%'))
+
+  // 4. Pool mode refresh: polls quota for ALL enabled accounts [b, a], SKIPS unchecked c@example.com,
+  //    and polls sessions/devices ONLY for the single inspected account b@example.com!
+  poolMode = 'pool'
+  calls.length = 0
+  const poolRefreshed = await ctrl.refreshSelected({ reloadAccounts: true })
+  assert.equal(poolRefreshed.selectionMode, 'pool')
+  assert.equal(poolRefreshed.quotaByAccount['a@example.com']?.status, 'ok')
+  assert.equal(poolRefreshed.quotaByAccount['a@example.com']?.fiveHourRemainingPercent, 88)
+  assert.equal(poolRefreshed.quotaByAccount['b@example.com']?.status, 'ok')
+  assert.equal(poolRefreshed.quotaByAccount['b@example.com']?.fiveHourRemainingPercent, 12)
+  assert.equal(poolRefreshed.quotaByAccount['c@example.com'], undefined)
+  assert.deepEqual(new Set(calls.filter((c) => c[0] === 'quota').map((c) => c[2])), new Set(['a@example.com', 'b@example.com']))
+  assert.deepEqual(calls.filter((c) => c[0] === 'sessions').map((c) => c[2]), ['b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'devices').map((c) => c[2]), ['b@example.com'])
+
+  const poolStatusBar = buildStatusBarItem(poolRefreshed)
+  assert.equal(poolStatusBar.tooltip, '')
+  assert.ok(poolStatusBar.text.includes('5/28'))
   ctrl.dispose()
 })
 
@@ -436,7 +470,8 @@ test('setPoolMode allows shared egress by default with ZERO network requests, re
   await ctrl.start()
   assert.equal(calls.filter((c) => c[0] === 'quota').length, 1)
 
-  // Default mode (requireIndependentEgress=false): shared-egress selection [a, dup] SUCCEEDS with ZERO network calls and non-blocking notice
+  // Default mode (requireIndependentEgress=false): shared-egress selection [a, dup] SUCCEEDS,
+  // auto-backfills quota for newly checked dup@example.com (with ZERO sessions/devices calls and ZERO calls to unchecked b@example.com!)
   const sharedRes = await ctrl.setPoolMode(['a@example.com', 'dup@example.com'])
   assert.equal(sharedRes.selectionMode, 'pool')
   assert.equal(sharedRes.requireIndependentEgress, false)
@@ -444,12 +479,15 @@ test('setPoolMode allows shared egress by default with ZERO network requests, re
   assert.equal(sharedRes.lastError, null)
   assert.equal(sharedRes.egressConflicts['dup@example.com'], undefined)
   assert.match(sharedRes.sharedEgressNotice ?? '', /共用出口 eg-a/)
-  assert.equal(calls.filter((c) => c[0] === 'quota').length, 1, 'setPoolMode must make ZERO quota requests')
-  assert.equal(calls.filter((c) => c[0] === 'sessions').length, 1, 'setPoolMode must make ZERO sessions requests')
-  assert.equal(calls.filter((c) => c[0] === 'devices').length, 1, 'setPoolMode must make ZERO devices requests')
+  assert.equal(sharedRes.quotaByAccount['a@example.com']?.status, 'ok')
+  assert.equal(sharedRes.quotaByAccount['dup@example.com']?.status, 'ok')
+  assert.equal(sharedRes.quotaByAccount['b@example.com'], undefined)
+  assert.equal(calls.filter((c) => c[0] === 'sessions').length, 1, 'setPoolMode must NOT trigger extra sessions calls')
+  assert.equal(calls.filter((c) => c[0] === 'devices').length, 1, 'setPoolMode must NOT trigger extra devices calls')
 
-  // Switch to [a, b] and turn on strict requireIndependentEgress=true -> now [a, dup] MUST be rejected without breaking [a, b]
-  await ctrl.setPoolMode(['a@example.com', 'b@example.com'])
+  // Switch to [a, b] -> backfills b@example.com quota; then turn on strict requireIndependentEgress=true -> [a, dup] rejected without breaking [a, b]
+  const abRes = await ctrl.setPoolMode(['a@example.com', 'b@example.com'])
+  assert.equal(abRes.quotaByAccount['b@example.com']?.fiveHourRemainingPercent, 45)
   requireIndependentEgress = true
   await ctrl.reloadAccountsOnly()
   const strictState = await ctrl.getState()
@@ -460,19 +498,114 @@ test('setPoolMode allows shared egress by default with ZERO network requests, re
   assert.match(conflictRes.lastError ?? '', /shared egressId/i)
   assert.deepEqual(conflictRes.enabledAccounts, ['a@example.com', 'b@example.com'])
 
-  // Inspect b@example.com in pool mode -> polls ONLY b@example.com without altering enabledAccounts or activeAccount
+  // Inspect b@example.com in pool mode -> polls ONLY b@example.com (quota + sessions/devices) without altering enabledAccounts or activeAccount
+  calls.length = 0
   const inspected = await ctrl.inspectAccount('b@example.com')
   assert.equal(inspected.selectedAccount, 'b@example.com')
   assert.equal(inspected.activeAccount, 'a@example.com')
   assert.deepEqual(inspected.enabledAccounts, ['a@example.com', 'b@example.com'])
   assert.equal(inspected.snapshot?.fiveHour?.usedPercent, 55)
-  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'sessions').map((c) => c[2]), ['b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'devices').map((c) => c[2]), ['b@example.com'])
 
-  // Subsequent refreshSelected in pool mode MUST keep inspecting b@example.com (NOT snap back to a@example.com)
+  // Subsequent refreshSelected in pool mode keeps inspecting b@example.com, refreshes quota for BOTH enabled accounts [b, a] (never unchecked dup), and queries sessions/devices ONLY for b@example.com
+  calls.length = 0
   await ctrl.refreshSelected({ reloadAccounts: true })
   assert.equal((await ctrl.getState()).selectedAccount, 'b@example.com')
-  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com', 'b@example.com'])
+  assert.deepEqual(new Set(calls.filter((c) => c[0] === 'quota').map((c) => c[2])), new Set(['a@example.com', 'b@example.com']))
+  assert.deepEqual(calls.filter((c) => c[0] === 'sessions').map((c) => c[2]), ['b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'devices').map((c) => c[2]), ['b@example.com'])
 
+  ctrl.dispose()
+})
+
+test('pool mode isolates single-account quota errors and enforces max 2 concurrent quota fetches', async () => {
+  let inflightQuota = 0
+  let maxObservedConcurrency = 0
+  const env = makeMockOrca()
+  const ctrl = createQuotaController(env.orca, {
+    runCli: async (args) => {
+      if (args[0] === 'auth' && args[1] === 'list') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify([
+            { account: 'a@example.com', egressId: 'eg-1', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: true },
+            { account: 'b@example.com', egressId: 'eg-1', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false },
+            { account: 'c@example.com', egressId: 'eg-1', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false },
+            { account: 'off@example.com', egressId: 'eg-1', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false }
+          ])
+        }
+      }
+      if (args[0] === 'pool' && args[1] === 'status') {
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            mode: 'pool',
+            defaultMaxConcurrent: 14,
+            requireIndependentEgress: false,
+            enabledAccounts: ['a@example.com', 'b@example.com', 'c@example.com'],
+            configuredEgresses: [
+              { egressId: 'eg-1', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'E1', country: 'US', region: 'US', tz: 'UTC', isDefault: true }
+            ],
+            totalActiveLeases: 0,
+            totalCapacity: 42,
+            enabledCount: 3,
+            eligibleCount: 3,
+            warnings: [],
+            accounts: []
+          })
+        }
+      }
+      if (args[0] === 'quota') {
+        const acct = args[2]
+        inflightQuota += 1
+        maxObservedConcurrency = Math.max(maxObservedConcurrency, inflightQuota)
+        await new Promise((r) => setTimeout(r, 15))
+        inflightQuota -= 1
+        if (acct === 'b@example.com') {
+          return { code: 1, stdout: '', stderr: 'egress timeout for b' }
+        }
+        return {
+          code: 0,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: true,
+            account: acct,
+            tierName: 'Ultra',
+            reading: {
+              status: 'allowed',
+              windows: {
+                five_hour: { utilization: acct === 'a@example.com' ? 0.2 : 0.35, resetsAt: 1798061051 },
+                seven_day: { utilization: acct === 'a@example.com' ? 0.1 : 0.25, resetsAt: 1798611851 }
+              }
+            }
+          })
+        }
+      }
+      if (args[0] === 'sessions') return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, totalCount: 5, activeCount: 0, recentActiveCount: 0, sessions: [] }) }
+      if (args[0] === 'devices') return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, deviceCount: 1, devices: [] }) }
+      return { code: 1, stdout: '', stderr: 'unexpected' }
+    },
+    now: () => 1798050000000,
+    schedulePolling: false,
+    cordisPatchPath: null
+  })
+
+  await ctrl.start()
+  const st = await ctrl.getState()
+  assert.ok(maxObservedConcurrency <= 2, `expected <= 2 concurrent quota calls, got ${maxObservedConcurrency}`)
+  assert.equal(st.quotaByAccount['a@example.com']?.status, 'ok')
+  assert.equal(st.quotaByAccount['a@example.com']?.fiveHourRemainingPercent, 80)
+  assert.equal(st.quotaByAccount['a@example.com']?.sevenDayRemainingPercent, 90)
+  assert.equal(st.quotaByAccount['b@example.com']?.status, 'error')
+  assert.match(st.quotaByAccount['b@example.com']?.error ?? '', /egress timeout/)
+  assert.equal(st.quotaByAccount['c@example.com']?.status, 'ok')
+  assert.equal(st.quotaByAccount['c@example.com']?.fiveHourRemainingPercent, 65)
+  assert.equal(st.quotaByAccount['off@example.com'], undefined, 'unchecked account must not be polled')
+  assert.equal(st.lastError, null, 'non-inspected account failure must not break inspected account')
   ctrl.dispose()
 })
 

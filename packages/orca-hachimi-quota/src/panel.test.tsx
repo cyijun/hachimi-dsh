@@ -1,6 +1,7 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
 import type {
+  AccountQuotaSummary,
   CloudActivitySnapshot,
   ConfiguredEgressInfo,
   CordisHardcodeWarning,
@@ -175,6 +176,7 @@ function makeState(
     cooldownOnB?: number
     cordisHardcodeWarning?: CordisHardcodeWarning | null
     loginFlow?: LoginFlowState
+    quotaByAccount?: Record<string, AccountQuotaSummary>
   } = {}
 ): QuotaState {
   const mode = opts.mode ?? 'single'
@@ -259,6 +261,32 @@ function makeState(
         : [])
     ],
     snapshot: snap,
+    quotaByAccount: opts.quotaByAccount ?? {
+      'a@example.com': {
+        account: 'a@example.com',
+        status: 'ok',
+        fiveHourRemainingPercent: 88,
+        sevenDayRemainingPercent: 97,
+        fiveHourUsedPercent: 12,
+        sevenDayUsedPercent: 3,
+        fiveHourResetsAtMs: 1798064400000,
+        sevenDayResetsAtMs: 1798611851000,
+        updatedAtMs: 1798050000000,
+        error: null
+      },
+      'b@example.com': {
+        account: 'b@example.com',
+        status: 'ok',
+        fiveHourRemainingPercent: 45,
+        sevenDayRemainingPercent: 89,
+        fiveHourUsedPercent: 55,
+        sevenDayUsedPercent: 11,
+        fiveHourResetsAtMs: 1798064400000,
+        sevenDayResetsAtMs: 1798611851000,
+        updatedAtMs: 1798050000000,
+        error: null
+      }
+    },
     cacheByAccount: { [selected]: snap },
     cloudActivity: cloud,
     cloudCacheByAccount: { [selected]: cloud },
@@ -336,10 +364,16 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
   assert.deepEqual(singleCalls, ['b@example.com'])
   assert.ok(view.find({ text: '已用 42%' }))
 
-  // Toggle top mode to 多选（并发池）-> default allows shared egress, so c@example.com is NOT blocked!
+  // Toggle top mode to 多选（并发池）-> default allows shared egress and displays per-account balances!
   await view.press({ type: 'Button', text: '多选（并发池）' })
   assert.equal(poolCalls.length, 1)
   assert.ok(view.find({ text: '并发池' }))
+  assert.ok(view.find({ text: /已为各启用账号展示余额/ }))
+  assert.ok(view.find({ text: '5h 剩 88%' }))
+  assert.ok(view.find({ text: '周 剩 97%' }))
+  assert.ok(view.find({ text: '5h 剩 45%' }))
+  assert.ok(view.find({ text: '周 剩 89%' }))
+  assert.ok(view.find({ text: '未启用' }))
   assert.equal(view.find({ text: '出口冲突' }), null)
   assert.ok(view.find({ text: '冷却 45s' }))
 
@@ -351,6 +385,46 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
   await view.toggle({ type: 'Checkbox', label: 'c@example.com' })
   assert.deepEqual(poolCalls.at(-1), ['a@example.com', 'b@example.com', 'c@example.com'])
   assert.ok(view.find({ text: /共用出口：a@example\.com、c@example\.com 共用出口 us-agy/ }))
+
+  // Single-account quota error displays isolated error badge without hiding healthy accounts' balances
+  await view.post(
+    'quota.updated',
+    makeState('a@example.com', 12, 3, {
+      mode: 'pool',
+      enabledAccounts: ['a@example.com', 'b@example.com'],
+      conflictOnC: true,
+      requireIndependentEgress: false,
+      quotaByAccount: {
+        'a@example.com': {
+          account: 'a@example.com',
+          status: 'ok',
+          fiveHourRemainingPercent: 88,
+          sevenDayRemainingPercent: 97,
+          fiveHourUsedPercent: 12,
+          sevenDayUsedPercent: 3,
+          fiveHourResetsAtMs: 1798064400000,
+          sevenDayResetsAtMs: 1798611851000,
+          updatedAtMs: 1798050000000,
+          error: null
+        },
+        'b@example.com': {
+          account: 'b@example.com',
+          status: 'error',
+          fiveHourRemainingPercent: null,
+          sevenDayRemainingPercent: null,
+          fiveHourUsedPercent: null,
+          sevenDayUsedPercent: null,
+          fiveHourResetsAtMs: null,
+          sevenDayResetsAtMs: null,
+          updatedAtMs: 1798050000000,
+          error: 'proxy timeout'
+        }
+      }
+    })
+  )
+  assert.ok(view.find({ text: '5h 剩 88%' }))
+  assert.ok(view.find({ text: '余额失败' }))
+  assert.ok(view.find({ text: 'proxy timeout' }))
 
   // Inspect another account -> calls account.inspect without modifying pool
   await view.press({ type: 'Button', text: '查看' })

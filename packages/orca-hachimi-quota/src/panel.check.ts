@@ -155,6 +155,32 @@ export default defineCheck({
         cacheByAccount: {
           'alpha@example.com': ALPHA_SNAP
         },
+        quotaByAccount: {
+          'alpha@example.com': {
+            account: 'alpha@example.com',
+            status: 'ok',
+            fiveHourRemainingPercent: 87.5,
+            sevenDayRemainingPercent: 95.8,
+            fiveHourUsedPercent: 12.5,
+            sevenDayUsedPercent: 4.2,
+            fiveHourResetsAtMs: 1798064400000,
+            sevenDayResetsAtMs: 1798611851000,
+            updatedAtMs: 1798050000000,
+            error: null
+          },
+          'beta@example.com': {
+            account: 'beta@example.com',
+            status: 'ok',
+            fiveHourRemainingPercent: 62,
+            sevenDayRemainingPercent: 81.5,
+            fiveHourUsedPercent: 38,
+            sevenDayUsedPercent: 18.5,
+            fiveHourResetsAtMs: 1798064400000,
+            sevenDayResetsAtMs: 1798611851000,
+            updatedAtMs: 1798050000000,
+            error: null
+          }
+        },
         cloudCacheByAccount: {
           'alpha@example.com': ALPHA_CLOUD
         },

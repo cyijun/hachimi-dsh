@@ -82,6 +82,13 @@ function windowTone(win: QuotaWindow | null): 'neutral' | 'warning' | 'danger' {
   return 'neutral'
 }
 
+function remainingTone(remPercent: number | null): 'neutral' | 'success' | 'warning' | 'danger' {
+  if (remPercent === null || !Number.isFinite(remPercent)) return 'neutral'
+  if (remPercent <= 0) return 'danger'
+  if (remPercent <= 15) return 'warning'
+  return 'success'
+}
+
 function concurrencyTone(activeLeases: number, maxConcurrent: number): 'neutral' | 'warning' | 'danger' {
   if (maxConcurrent <= 0) return 'neutral'
   if (activeLeases >= maxConcurrent) return 'danger'
@@ -518,9 +525,9 @@ export default function Panel() {
         <Text size="xs" muted>
           {selectionMode === 'pool'
             ? state.requireIndependentEgress
-              ? '勾选参与并发池的账号（已开启严格独立出口校验）；额度与跨设备会话仅轮询当前查看账号。'
-              : '勾选参与并发池的账号（支持共用已配置出口）；额度与跨设备会话仅轮询当前查看账号。'
-            : '点击账号切换全局活跃账号（关闭并发池），并仅拉取该账号的额度与跨设备会话。'}
+              ? '已为各启用账号展示余额（已开启严格独立出口校验），跨设备会话仅查当前查看账号。'
+              : '已为各启用账号展示余额（支持共用已配置出口），跨设备会话仅查当前查看账号。'
+            : '仅轮询当前选中账号；点击其他账号切换全局活跃账号并仅拉取该账号额度。'}
         </Text>
 
         {selectionMode === 'pool' && !state.requireIndependentEgress && state.sharedEgressNotice ? (
@@ -716,6 +723,8 @@ export default function Panel() {
               const conflictMessage =
                 conflictList.length > 0 ? conflictList.join('；') : poolIneligibleReason || ''
               const cached = state.cacheByAccount[item.account]
+              const quotaSummary = state.quotaByAccount[item.account] ?? null
+              const shortErr = quotaSummary?.error ? quotaSummary.error.slice(0, 48) : null
 
               return (
                 <Box
@@ -761,10 +770,45 @@ export default function Panel() {
                     {poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
                       <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
                     ) : null}
-                    {!isInspected && cached?.ok && cached.fiveHour ? (
-                      <Text size="xs" muted>{`缓存 5h ${formatPercent(cached.fiveHour.usedPercent)}`}</Text>
-                    ) : null}
                   </Row>
+
+                  {isChecked ? (
+                    quotaSummary?.status === 'loading' ? (
+                      <Row gap="xs" align="center">
+                        <Spinner label="余额查询中" labelHidden />
+                        <Text size="xs" muted>余额更新中…</Text>
+                      </Row>
+                    ) : quotaSummary?.status === 'ok' ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={remainingTone(quotaSummary.fiveHourRemainingPercent)}>
+                          {`5h 剩 ${quotaSummary.fiveHourRemainingPercent !== null ? formatPercent(quotaSummary.fiveHourRemainingPercent) : '—'}`}
+                        </Badge>
+                        <Badge tone={remainingTone(quotaSummary.sevenDayRemainingPercent)}>
+                          {`周 剩 ${quotaSummary.sevenDayRemainingPercent !== null ? formatPercent(quotaSummary.sevenDayRemainingPercent) : '—'}`}
+                        </Badge>
+                      </Row>
+                    ) : quotaSummary?.status === 'error' ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone="danger">余额失败</Badge>
+                        {shortErr ? <Text size="xs" tone="danger">{shortErr}</Text> : null}
+                      </Row>
+                    ) : cached?.ok && cached.fiveHour ? (
+                      <Row gap="xs" align="center" wrap>
+                        <Badge tone={remainingTone(Math.max(0, 100 - cached.fiveHour.usedPercent))}>
+                          {`5h 剩 ${formatPercent(Math.max(0, 100 - cached.fiveHour.usedPercent))}`}
+                        </Badge>
+                        {cached.sevenDay ? (
+                          <Badge tone={remainingTone(Math.max(0, 100 - cached.sevenDay.usedPercent))}>
+                            {`周 剩 ${formatPercent(Math.max(0, 100 - cached.sevenDay.usedPercent))}`}
+                          </Badge>
+                        ) : null}
+                      </Row>
+                    ) : (
+                      <Text size="xs" muted>余额待拉取</Text>
+                    )
+                  ) : (
+                    <Text size="xs" muted>未启用</Text>
+                  )}
 
                   {hasConflict ? (
                     <Text size="xs" tone="danger">{conflictMessage}</Text>
@@ -781,7 +825,11 @@ export default function Panel() {
       {state.selectedAccount ? (
         <Card
           title={state.selectedAccount}
-          description={`当前查看账号 · 仅轮询此 1 个账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`}
+          description={
+            selectionMode === 'pool'
+              ? `当前查看账号（跨设备会话仅查此账号）· 每 ${state.pollIntervalMinutes} 分钟自动更新`
+              : `仅轮询当前选中账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`
+          }
         >
           <Stack gap="md">
             <Row gap="xs" align="center" wrap>

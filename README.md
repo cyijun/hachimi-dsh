@@ -195,12 +195,12 @@ $GEM_CLI pool disable --json
 
 ---
 
-## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.2）
+## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.3）
 
 单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看当前查看账号的 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，支持：
 - **面板内发起 S256 PKCE 登录**：从 `guard.json` 选择脱敏出口，支持浏览器回调与 `--no-browser` 手动粘贴回调 URL/授权码，支持取消与超时回收；
 - **顶部「单选（单账号）」↔「多选（并发池）」模式切换**：单选模式点击即切换全局活跃账号并关闭并发池；多选模式通过复选框管理 `enabledAccounts` 并发池白名单（**默认允许多个账号共用同一已配置出口**，仅对缺失/无效 `guard.json` 出口拦截，或在用户手动设置 `requireIndependentEgress: true` 时回退为严格独立出口阻断），并可单独点击「查看」切换下方详情账号；
-- **严格轮询不变量与最小权限**：无论单选还是多选并发池，定时轮询（默认每 5 分钟）与手动刷新永远**只查询当前查看的 1 个账号**；状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`（零新增权限）。
+- **分层轮询与最小权限**：单选模式仅轮询当前选中 1 个账号；多选并发池模式以最多 2 并发限流为各已启用账号拉取并展示 `5h 剩 %` / `周 剩 %` 余额（未勾选账号不轮询、单号失败隔离），较重的跨设备会话与设备查询仍仅查当前查看的 1 个账号；状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`（零新增权限）。
 
 `packages/orca-hachimi-quota/src/worker.ts` 优先通过 monorepo 相对路径定位同仓 `packages/gem-runtime/gem/gem-cli.ts`，找不到时依次回退到插件设置 `gemCliPath` 与 `~/Documents/workspace/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`，克隆单仓后在 macOS / Windows / Linux 均可开箱运行。
 

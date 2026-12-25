@@ -75,6 +75,23 @@ export interface QuotaWindow {
   total: number | null
 }
 
+export type AccountQuotaFetchStatus = 'ok' | 'loading' | 'error'
+
+export interface AccountQuotaSummary {
+  account: string
+  status: AccountQuotaFetchStatus
+  /** Remaining 5-hour quota percentage in [0, 100], rounded to 1 decimal place. */
+  fiveHourRemainingPercent: number | null
+  /** Remaining 7-day quota percentage in [0, 100], rounded to 1 decimal place. */
+  sevenDayRemainingPercent: number | null
+  fiveHourUsedPercent: number | null
+  sevenDayUsedPercent: number | null
+  fiveHourResetsAtMs: number | null
+  sevenDayResetsAtMs: number | null
+  updatedAtMs: number | null
+  error: string | null
+}
+
 export interface AccountQuotaSnapshot {
   ok: boolean
   account: string
@@ -151,6 +168,8 @@ export interface QuotaState {
   loginFlow: LoginFlowState
   accounts: GemAccountInfo[]
   snapshot: AccountQuotaSnapshot | null
+  /** Per-account balance summary (5h/7d remaining %, resetsAt, ok/loading/error, updatedAt). */
+  quotaByAccount: Record<string, AccountQuotaSummary>
   /** Last known snapshots by account email, purely for display; never polled in background. */
   cacheByAccount: Record<string, AccountQuotaSnapshot>
   /** Cloud cross-device sessions & devices summary for the currently inspected account only. */
