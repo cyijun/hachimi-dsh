@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -110,6 +111,7 @@ describe('gem-auth.ts: standalone S256 PKCE login', () => {
 
       // Never print tokens or client_secret
       const serialized = JSON.stringify(res) + '\n' + outputLines.join('\n');
+      assert.ok(outputLines.some((l) => l.startsWith('AUTH_URL=https://accounts.google.com/')));
       assert.equal(serialized.includes('fake-access-token-secret'), false);
       assert.equal(serialized.includes('fake-refresh-token-secret'), false);
       assert.equal(serialized.includes('test-client-secret-value'), false);
@@ -236,6 +238,97 @@ describe('gem-auth.ts: standalone S256 PKCE login', () => {
       assert.equal(parsePkceCallbackInput('plain_code_xyz', 's1'), 'plain_code_xyz');
       assert.equal(parsePkceCallbackInput('http://127.0.0.1:9999/?code=c1&state=s1', 's1'), 'c1');
       assert.throws(() => parsePkceCallbackInput('http://127.0.0.1:9999/?code=c1&state=s2', 's1'), /state mismatch/i);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('flushes AUTH_URL immediately in non-TTY spawned child process (--no-browser), completes login via piped stdin, and exits cleanly on EOF without leaking secrets', async () => {
+    const root = createTempRootWithOAuthClient();
+    const gemAuthUrl = new URL('../../packages/gem-runtime/gem/gem-auth.ts', import.meta.url).href;
+    const script = `
+      import { loginViaPkce } from ${JSON.stringify(gemAuthUrl)};
+      const res = await loginViaPkce({
+        root: process.env.TEST_ROOT,
+        account: 'subproc@example.com',
+        egressId: 'eg-subproc',
+        noBrowser: true,
+        fetchToken: async ({ params }) => ({
+          access_token: 'SUBPROC_SECRET_ACCESS_' + params.code,
+          refresh_token: 'SUBPROC_SECRET_REFRESH',
+          token_type: 'Bearer',
+          expires_in: 3600,
+        }),
+      });
+      process.stdout.write(JSON.stringify(res) + '\\n');
+    `;
+
+    const runSubproc = (mode) =>
+      new Promise((resolveExit, rejectExit) => {
+        const child = spawn(process.execPath, ['--input-type=module', '-e', script], {
+          stdio: ['pipe', 'pipe', 'pipe'],
+          env: { ...process.env, TEST_ROOT: root },
+        });
+        let stdout = '';
+        let stderr = '';
+        let authUrl = '';
+        let acted = false;
+        const timer = setTimeout(() => {
+          child.kill('SIGKILL');
+          rejectExit(new Error(`non-TTY child hung in mode=${mode}`));
+        }, 8000);
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString('utf8');
+          const m = stderr.match(/^AUTH_URL=(https:\/\/accounts\.google\.com\/[^\r\n]+)/m);
+          if (m && !acted) {
+            acted = true;
+            authUrl = m[1];
+            if (mode === 'paste') {
+              const u = new URL(authUrl);
+              const state = u.searchParams.get('state');
+              const redirectUri = u.searchParams.get('redirect_uri');
+              child.stdin.write(`${redirectUri}/?state=${encodeURIComponent(state)}&code=piped_code_ok\n`);
+              child.stdin.end();
+            } else {
+              child.stdin.end();
+            }
+          }
+        });
+        child.on('error', (err) => {
+          clearTimeout(timer);
+          rejectExit(err);
+        });
+        child.on('close', (code) => {
+          clearTimeout(timer);
+          resolveExit({ code, stdout, stderr, authUrl });
+        });
+      });
+
+    try {
+      // 1. Pasting callback URL via piped stdin completes login cleanly with zero secret leaks
+      const okRun = await runSubproc('paste');
+      assert.equal(okRun.code, 0, `expected exit 0, stderr=${okRun.stderr}`);
+      assert.ok(okRun.authUrl.startsWith('https://accounts.google.com/'));
+      const parsedOut = JSON.parse(okRun.stdout);
+      assert.equal(parsedOut.ok, true);
+      assert.equal(parsedOut.account, 'subproc@example.com');
+      assert.equal(parsedOut.egressId, 'eg-subproc');
+      assert.equal(parsedOut.hasRefreshToken, true);
+      const saved = readGemAuth(root, 'subproc@example.com');
+      assert.equal(saved.access_token, 'SUBPROC_SECRET_ACCESS_piped_code_ok');
+      const combinedOk = okRun.stdout + okRun.stderr;
+      assert.equal(combinedOk.includes('SUBPROC_SECRET_ACCESS'), false);
+      assert.equal(combinedOk.includes('SUBPROC_SECRET_REFRESH'), false);
+      assert.equal(combinedOk.includes('test-client-secret-value'), false);
+
+      // 2. Closing stdin without pasting exits cleanly (no hang)
+      const eofRun = await runSubproc('eof');
+      assert.notEqual(eofRun.code, 0);
+      assert.ok(eofRun.authUrl.startsWith('https://accounts.google.com/'));
+      assert.equal((eofRun.stdout + eofRun.stderr).includes('test-client-secret-value'), false);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

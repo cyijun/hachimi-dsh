@@ -1,6 +1,54 @@
 // `orca plugin check` renders the panel once per scenario, each with the worker on a fresh
-// host. Seed persisted state so check renders empty, single-mode, and pool-mode states cleanly.
+// host. Seed persisted state so check renders fresh, single, pool, and loginPending states cleanly.
 import { defineCheck } from 'orca/testing'
+
+const SAMPLE_EGRESSES = [
+  {
+    egressId: 'us-agy',
+    type: 'http-connect',
+    host: '198.51.100.10',
+    port: 8001,
+    expectedIp: '203.0.113.10',
+    label: 'US',
+    country: 'US',
+    region: 'US',
+    tz: 'America/Los_Angeles',
+    isDefault: true
+  },
+  {
+    egressId: 'jp-8765',
+    type: 'http-connect',
+    host: '198.51.100.11',
+    port: 8002,
+    expectedIp: '203.0.113.11',
+    label: 'JP',
+    country: 'JP',
+    region: 'JP',
+    tz: 'Asia/Tokyo',
+    isDefault: false
+  }
+]
+
+const SAMPLE_ACCOUNTS = [
+  {
+    account: 'alpha@example.com',
+    egressId: 'us-agy',
+    deviceId: null,
+    hasRefreshToken: true,
+    tosAccepted: true,
+    expiresAtMs: 1799000000000,
+    active: true
+  },
+  {
+    account: 'beta@example.com',
+    egressId: 'jp-8765',
+    deviceId: null,
+    hasRefreshToken: true,
+    tosAccepted: true,
+    expiresAtMs: 1799000000000,
+    active: false
+  }
+]
 
 const ALPHA_SNAP = {
   ok: true,
@@ -50,10 +98,13 @@ const ALPHA_CLOUD = {
 
 export default defineCheck({
   fresh: {},
-  seeded: {
+  single: {
     storage: {
       hachimiQuotaState: {
         selectedAccount: 'alpha@example.com',
+        selectionMode: 'single',
+        accounts: SAMPLE_ACCOUNTS,
+        configuredEgresses: SAMPLE_EGRESSES,
         cacheByAccount: {
           'alpha@example.com': ALPHA_SNAP
         },
@@ -63,6 +114,8 @@ export default defineCheck({
         pool: {
           mode: 'single',
           defaultMaxConcurrent: 14,
+          enabledAccounts: null,
+          configuredEgresses: SAMPLE_EGRESSES,
           totalActiveLeases: 1,
           totalCapacity: 14,
           enabledCount: 1,
@@ -91,10 +144,14 @@ export default defineCheck({
       }
     }
   },
-  poolMode: {
+  pool: {
     storage: {
       hachimiQuotaState: {
         selectedAccount: 'alpha@example.com',
+        selectionMode: 'pool',
+        enabledAccounts: ['alpha@example.com', 'beta@example.com'],
+        accounts: SAMPLE_ACCOUNTS,
+        configuredEgresses: SAMPLE_EGRESSES,
         cacheByAccount: {
           'alpha@example.com': ALPHA_SNAP
         },
@@ -104,6 +161,8 @@ export default defineCheck({
         pool: {
           mode: 'pool',
           defaultMaxConcurrent: 14,
+          enabledAccounts: ['alpha@example.com', 'beta@example.com'],
+          configuredEgresses: SAMPLE_EGRESSES,
           totalActiveLeases: 3,
           totalCapacity: 28,
           enabledCount: 2,
@@ -144,6 +203,44 @@ export default defineCheck({
               cooldownReason: 'RESOURCE_EXHAUSTED'
             }
           }
+        }
+      }
+    }
+  },
+  loginPending: {
+    storage: {
+      hachimiQuotaState: {
+        selectedAccount: 'alpha@example.com',
+        selectionMode: 'single',
+        accounts: SAMPLE_ACCOUNTS,
+        configuredEgresses: SAMPLE_EGRESSES,
+        loginFlow: {
+          status: 'awaiting_paste',
+          account: 'gamma@example.com',
+          egressId: 'jp-8765',
+          noBrowser: true,
+          authUrl: 'https://accounts.google.com/o/oauth2/auth?state=example&code_challenge_method=S256',
+          startedAtMs: 1798050000000,
+          error: null
+        },
+        cacheByAccount: {
+          'alpha@example.com': ALPHA_SNAP
+        },
+        cloudCacheByAccount: {
+          'alpha@example.com': ALPHA_CLOUD
+        },
+        pool: {
+          mode: 'single',
+          defaultMaxConcurrent: 14,
+          enabledAccounts: null,
+          configuredEgresses: SAMPLE_EGRESSES,
+          totalActiveLeases: 1,
+          totalCapacity: 14,
+          enabledCount: 1,
+          eligibleCount: 1,
+          fetchedAtMs: 1798050000000,
+          warnings: [],
+          accountsByEmail: {}
         }
       }
     }

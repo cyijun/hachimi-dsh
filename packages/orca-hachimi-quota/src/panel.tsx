@@ -1,4 +1,5 @@
-// Orca components panel for Gemini Janus quota monitoring, pure-local concurrency display, and account switching.
+// Orca components panel for Gemini Janus quota monitoring, pure-local concurrency pool,
+// single/multi-account mode switching, and panel-initiated S256 PKCE login.
 // No build step: Orca strips the types and compiles the JSX when the panel loads.
 import {
   atom,
@@ -7,9 +8,13 @@ import {
   Button,
   Callout,
   Card,
+  Checkbox,
+  Code,
   EmptyState,
+  Field,
   Heading,
   IconButton,
+  Input,
   List,
   ListItem,
   plugin,
@@ -17,17 +22,34 @@ import {
   read,
   RelativeTime,
   Row,
+  Select,
   Separator,
   set,
   Spinner,
   Stack,
   Text,
+  Toolbar,
   type PanelContext
 } from 'orca'
-import type { AccountPoolInfo, CloudActivitySnapshot, PoolMode, QuotaState, QuotaWindow } from './protocol'
+import type {
+  AccountPoolInfo,
+  CloudActivitySnapshot,
+  ConfiguredEgressInfo,
+  LoginFlowStatus,
+  PoolMode,
+  QuotaState,
+  QuotaWindow
+} from './protocol'
 
 const quotaState = atom<QuotaState | null>(null)
 const panelError = atom<string | null>(null)
+const loginFormOpen = atom<boolean>(false)
+const loginEmail = atom<string>('')
+const loginEgressId = atom<string>('')
+const loginNoBrowser = atom<boolean>(false)
+const loginCallbackInput = atom<string>('')
+const loginSuccessNote = atom<string | null>(null)
+const lastSeenLoginStatus = atom<LoginFlowStatus>('idle')
 
 const RESET_TIME_FORMATTER = new Intl.DateTimeFormat('zh-CN', {
   month: 'numeric',
@@ -82,43 +104,117 @@ function formatDeviceHosts(cloud: CloudActivitySnapshot): string {
   return hosts.length > 4 ? `${shown} 等 ${hosts.length} 台` : shown
 }
 
+function formatEgressOptionLabel(e: ConfiguredEgressInfo): string {
+  const regionPart = e.region && e.region !== e.egressId ? `/${e.region}` : ''
+  return `${e.egressId} · ${e.expectedIp}${regionPart}`
+}
+
+function isLoginRunningStatus(status: LoginFlowStatus): boolean {
+  return status === 'awaiting_browser' || status === 'awaiting_paste' || status === 'exchanging'
+}
+
+function loginStatusText(status: LoginFlowStatus, noBrowser: boolean): string {
+  if (status === 'awaiting_browser') return '等待浏览器完成 Google OAuth 授权…'
+  if (status === 'awaiting_paste') {
+    return noBrowser ? '请复制下方链接到浏览器授权后，粘贴回调 URL 或授权码：' : '等待授权回调…'
+  }
+  if (status === 'exchanging') return '正在通过锁出口换取令牌…'
+  if (status === 'succeeded') return '登录成功，已刷新本地账号列表。'
+  if (status === 'error') return '登录未完成，请检查错误提示。'
+  return ''
+}
+
 function accountDescription(
   egressId: string | null,
   hasRefreshToken: boolean,
   expiresAtMs: number | null,
-  poolInfo: AccountPoolInfo | null,
-  poolMode: PoolMode
+  poolInfo: AccountPoolInfo | null
 ): string {
   const parts: string[] = []
+  if (egressId) parts.push(`出口 ${egressId}`)
   if (poolInfo) {
     parts.push(`并发 ${poolInfo.activeLeases}/${poolInfo.maxConcurrent}`)
     if (poolInfo.cooldownRemainingMs > 0) {
       parts.push(`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`)
     }
-    if (poolMode === 'pool') {
-      if (!poolInfo.enabled) {
-        parts.push('池内已禁用')
-      } else if (!poolInfo.independentEgressOk) {
-        parts.push(`独立出口异常（${poolInfo.independentEgressReason || '不可入池'}）`)
-      }
-    }
   }
-  if (egressId) parts.push(`出口 ${egressId}`)
   if (!hasRefreshToken) {
     parts.push('无刷新令牌')
   } else if (expiresAtMs !== null && expiresAtMs <= Date.now()) {
-    parts.push('Access 已过期（下次请求自动续期）')
+    parts.push('Access 已过期')
   } else {
     parts.push('刷新令牌有效')
   }
   return parts.join(' · ')
 }
 
+function computeInitialPoolSelection(state: QuotaState): string[] {
+  const known = new Set(state.accounts.map((a) => a.account))
+  const saved = state.enabledAccounts.filter((a) => known.has(a))
+  if (saved.length > 0) return saved
+
+  // Pick a maximal conflict-free set starting with the currently selected/active account.
+  const ordered = [...state.accounts].sort((a, b) => {
+    if (a.account === state.selectedAccount) return -1
+    if (b.account === state.selectedAccount) return 1
+    return a.account.localeCompare(b.account)
+  })
+  const egressById = new Map(state.configuredEgresses.map((e) => [e.egressId, e]))
+  const picked: string[] = []
+  const usedIds = new Set<string>()
+  const usedEndpoints = new Set<string>()
+  const usedIps = new Set<string>()
+
+  for (const a of ordered) {
+    const p = state.pool?.accountsByEmail[a.account] ?? null
+    const egId = p?.egressId ?? a.egressId ?? null
+    if (!egId) continue
+    const cfg = egressById.get(egId) ?? null
+    if (state.configuredEgresses.length > 0 && !cfg) continue
+    const endpoint = p?.endpoint ?? (cfg ? `${cfg.host}:${cfg.port}` : null)
+    const expectedIp = p?.expectedIp ?? cfg?.expectedIp ?? null
+    if (usedIds.has(egId)) continue
+    if (endpoint && usedEndpoints.has(endpoint)) continue
+    if (expectedIp && usedIps.has(expectedIp)) continue
+    picked.push(a.account)
+    usedIds.add(egId)
+    if (endpoint) usedEndpoints.add(endpoint)
+    if (expectedIp) usedIps.add(expectedIp)
+  }
+
+  if (picked.length > 0) return picked
+  if (state.selectedAccount) return [state.selectedAccount]
+  return state.accounts[0] ? [state.accounts[0].account] : []
+}
+
+function applyIncomingState(next: QuotaState): void {
+  const prevStatus = read(lastSeenLoginStatus)
+  const nextStatus = next.loginFlow.status
+  set(quotaState, next)
+  set(lastSeenLoginStatus, nextStatus)
+
+  // Seed default egressId when none is selected yet.
+  if (!read(loginEgressId) && next.configuredEgresses.length > 0) {
+    const def = next.configuredEgresses.find((e) => e.isDefault) ?? next.configuredEgresses[0]
+    set(loginEgressId, def.egressId)
+  }
+
+  if (nextStatus === 'succeeded' && prevStatus !== 'succeeded') {
+    set(loginFormOpen, false)
+    set(loginEmail, '')
+    set(loginCallbackInput, '')
+    set(loginSuccessNote, next.loginFlow.account ? `已完成 ${next.loginFlow.account} 登录` : '已完成账号登录')
+  } else if (isLoginRunningStatus(nextStatus)) {
+    set(loginFormOpen, true)
+    set(loginSuccessNote, null)
+  }
+}
+
 async function applyRequest(promise: Promise<QuotaState>): Promise<void> {
   set(panelError, null)
   try {
     const next = await promise
-    set(quotaState, next)
+    applyIncomingState(next)
   } catch (err) {
     set(panelError, err instanceof Error ? err.message : String(err))
   }
@@ -132,10 +228,87 @@ async function handleReloadAccounts(): Promise<void> {
   await applyRequest(plugin.request('account.reload'))
 }
 
-async function handleSelectAccount(account: string): Promise<void> {
+async function handleSwitchToSingleMode(): Promise<void> {
   const current = read(quotaState)
-  if (!current || current.selectedAccount === account || current.switchingTo) return
-  await applyRequest(plugin.request('account.select', { account }))
+  if (!current || current.selectionMode === 'single' || current.switchingTo) return
+  const target = current.selectedAccount || current.activeAccount || current.accounts[0]?.account
+  if (!target) return
+  await applyRequest(plugin.request('mode.setSingleAccount', { account: target }))
+}
+
+async function handleSwitchToPoolMode(): Promise<void> {
+  const current = read(quotaState)
+  if (!current || current.selectionMode === 'pool' || current.switchingTo) return
+  const initialAccounts = computeInitialPoolSelection(current)
+  if (initialAccounts.length === 0) {
+    set(panelError, '暂无可加入并发池的账号，请先登录账号并配置独立出口。')
+    return
+  }
+  await applyRequest(plugin.request('mode.setPoolMode', { enabledAccounts: initialAccounts }))
+}
+
+async function handleSelectSingleAccount(account: string): Promise<void> {
+  const current = read(quotaState)
+  if (!current || current.switchingTo) return
+  if (current.selectionMode === 'single' && current.selectedAccount === account) return
+  await applyRequest(plugin.request('mode.setSingleAccount', { account }))
+}
+
+async function handleTogglePoolAccount(account: string, checked: boolean): Promise<void> {
+  const current = read(quotaState)
+  if (!current || current.switchingTo) return
+  const existing = new Set(current.enabledAccounts)
+  if (checked) {
+    const conflicts = current.egressConflicts[account]
+    if (conflicts && conflicts.length > 0) {
+      set(panelError, `无法勾选 ${account}：${conflicts.join('；')}`)
+      return
+    }
+    existing.add(account)
+  } else {
+    if (existing.size <= 1 && existing.has(account)) {
+      set(panelError, '并发池至少需保留 1 个账号；如需单账号模式请切换顶部「单选（单账号）」。')
+      return
+    }
+    existing.delete(account)
+  }
+  await applyRequest(plugin.request('mode.setPoolMode', { enabledAccounts: [...existing] }))
+}
+
+async function handleInspectAccount(account: string): Promise<void> {
+  const current = read(quotaState)
+  if (!current || current.switchingTo || current.selectedAccount === account) return
+  await applyRequest(plugin.request('account.inspect', { account }))
+}
+
+async function handleStartLogin(): Promise<void> {
+  const account = read(loginEmail).trim()
+  const egressId = read(loginEgressId).trim()
+  const noBrowser = read(loginNoBrowser)
+  if (!account) {
+    set(panelError, '请输入 Google 账号邮箱')
+    return
+  }
+  if (!egressId) {
+    set(panelError, '请选择独立出口（egressId）')
+    return
+  }
+  set(loginSuccessNote, null)
+  await applyRequest(plugin.request('login.start', { account, egressId, noBrowser }))
+}
+
+async function handleSubmitCallback(): Promise<void> {
+  const input = read(loginCallbackInput).trim()
+  if (!input) {
+    set(panelError, '请粘贴回调 URL 或授权码')
+    return
+  }
+  await applyRequest(plugin.request('login.submitCallback', { input }))
+}
+
+async function handleCancelLogin(): Promise<void> {
+  set(loginCallbackInput, '')
+  await applyRequest(plugin.request('login.cancel'))
 }
 
 function WindowMeter(props: { title: string; win: QuotaWindow | null }) {
@@ -179,7 +352,7 @@ function WindowMeter(props: { title: string; win: QuotaWindow | null }) {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('quota.updated', (next) => {
-      set(quotaState, next)
+      applyIncomingState(next)
     })
   )
   void applyRequest(plugin.request('quota.getState'))
@@ -188,6 +361,12 @@ export function setup(ctx: PanelContext): void {
 export default function Panel() {
   const state = read(quotaState)
   const err = read(panelError)
+  const formOpen = read(loginFormOpen)
+  const emailVal = read(loginEmail)
+  const egressVal = read(loginEgressId)
+  const noBrowserVal = read(loginNoBrowser)
+  const callbackVal = read(loginCallbackInput)
+  const successNote = read(loginSuccessNote)
 
   if (!state) {
     return (
@@ -213,20 +392,29 @@ export default function Panel() {
   const tierLabel = snap?.ok && snap.tierName ? snap.tierName : null
   const displayError = err || state.lastError
   const pool = state.pool
-  const poolMode: PoolMode = pool?.mode === 'pool' ? 'pool' : 'single'
+  const selectionMode: PoolMode = state.selectionMode === 'pool' ? 'pool' : 'single'
   const selectedPoolInfo =
     state.selectedAccount && pool ? pool.accountsByEmail[state.selectedAccount] ?? null : null
-  const showPoolWarnings = poolMode === 'pool' && Boolean(pool && pool.warnings.length > 0)
+  const showPoolWarnings = selectionMode === 'pool' && Boolean(pool && pool.warnings.length > 0)
   const selectedMaxConcurrent = selectedPoolInfo?.maxConcurrent ?? pool?.defaultMaxConcurrent ?? 14
   const deviceHostSummary = cloud && cloud.devicesOk ? formatDeviceHosts(cloud) : ''
+  const enabledSet = new Set(state.enabledAccounts)
+
+  const loginFlow = state.loginFlow
+  const loginRunning = isLoginRunningStatus(loginFlow.status)
+  const showLoginCard = formOpen || loginRunning || loginFlow.status === 'error'
+  const egressOptions = state.configuredEgresses.map((e) => ({
+    value: e.egressId,
+    label: formatEgressOptionLabel(e)
+  }))
 
   return (
     <Stack gap="md">
       <Row justify="between" align="center">
         <Row gap="sm" align="center" wrap>
           <Heading level={2}>Janus 额度</Heading>
-          <Badge tone={poolMode === 'pool' ? 'accent' : 'neutral'}>
-            {poolMode === 'pool' ? '并发池' : '单账号'}
+          <Badge tone={selectionMode === 'pool' ? 'accent' : 'neutral'}>
+            {selectionMode === 'pool' ? '并发池' : '单账号'}
           </Badge>
           {tierLabel ? <Badge tone="accent">{tierLabel}</Badge> : null}
         </Row>
@@ -242,9 +430,42 @@ export default function Panel() {
         </Row>
       </Row>
 
+      <Toolbar label="账号模式切换" gap="xs">
+        <Button
+          size="xs"
+          variant={selectionMode === 'single' ? 'solid' : 'outline'}
+          tone={selectionMode === 'single' ? 'accent' : 'neutral'}
+          disabled={Boolean(state.switchingTo) || state.accounts.length === 0}
+          onPress={() => void handleSwitchToSingleMode()}
+        >
+          单选（单账号）
+        </Button>
+        <Button
+          size="xs"
+          variant={selectionMode === 'pool' ? 'solid' : 'outline'}
+          tone={selectionMode === 'pool' ? 'accent' : 'neutral'}
+          disabled={Boolean(state.switchingTo) || state.accounts.length === 0}
+          onPress={() => void handleSwitchToPoolMode()}
+        >
+          多选（并发池）
+        </Button>
+      </Toolbar>
+
+      {state.cordisHardcodeWarning ? (
+        <Callout tone="warning" title="检测到硬编码配置" icon="warning">
+          <Text size="xs">{state.cordisHardcodeWarning.message}</Text>
+        </Callout>
+      ) : null}
+
       {displayError ? (
-        <Callout tone="warning" title="额度查询提示" icon="warning">
+        <Callout tone="warning" title="操作提示" icon="warning">
           <Text size="xs">{displayError}</Text>
+        </Callout>
+      ) : null}
+
+      {successNote ? (
+        <Callout tone="success" title="登录完成" icon="check">
+          <Text size="xs">{successNote}</Text>
         </Callout>
       ) : null}
 
@@ -254,24 +475,305 @@ export default function Panel() {
         </Callout>
       ) : null}
 
-      {!state.selectedAccount ? (
-        <EmptyState
-          icon="agent"
-          title="未找到已登录的 Janus 账号"
-          description="请先在终端执行 gem auth login --account <email> 完成登录后重新扫描。"
-        >
-          <Button variant="outline" icon="refresh" onPress={() => void handleReloadAccounts()}>
-            重新扫描账号
-          </Button>
-        </EmptyState>
-      ) : (
+      <Stack gap="sm">
+        <Row justify="between" align="center" wrap>
+          <Row gap="xs" align="center" wrap>
+            <Heading level={3}>
+              {selectionMode === 'pool' ? '并发池账号' : '账号切换'}
+            </Heading>
+            {pool && selectionMode === 'pool' ? (
+              <Badge tone="neutral">
+                {`池并发 ${pool.totalActiveLeases}/${pool.totalCapacity}`}
+              </Badge>
+            ) : null}
+          </Row>
+          <Row gap="xs" align="center">
+            <Button
+              variant={showLoginCard ? 'solid' : 'outline'}
+              tone={showLoginCard ? 'accent' : 'neutral'}
+              size="xs"
+              icon="add"
+              disabled={loginRunning}
+              onPress={() => {
+                set(loginSuccessNote, null)
+                set(loginFormOpen, !formOpen)
+              }}
+            >
+              + 登录账号
+            </Button>
+            <Button
+              variant="ghost"
+              size="xs"
+              icon="refresh"
+              disabled={busy}
+              onPress={() => void handleReloadAccounts()}
+            >
+              重扫
+            </Button>
+          </Row>
+        </Row>
+
+        <Text size="xs" muted>
+          {selectionMode === 'pool'
+            ? '勾选参与并发池的账号（须绑定互不冲突的独立出口）；额度与跨设备会话仅轮询当前查看账号。'
+            : '点击账号切换全局活跃账号（关闭并发池），并仅拉取该账号的额度与跨设备会话。'}
+        </Text>
+
+        {showLoginCard ? (
+          <Card
+            title="登录账号（PKCE）"
+            description="通过选定独立出口完成 Google OAuth 登录，凭据仅存于本地 0600 文件"
+          >
+            <Stack gap="sm">
+              {state.configuredEgresses.length === 0 ? (
+                <Callout tone="warning" title="未检测到已配置出口" icon="warning">
+                  <Text size="xs">请先在 ~/.hachimi/private/guard.json 中配置独立出口，再点击「重扫」。</Text>
+                </Callout>
+              ) : null}
+
+              <Input
+                label="Google 账号邮箱"
+                placeholder="name@example.com"
+                value={emailVal}
+                disabled={loginRunning}
+                onChange={(v) => set(loginEmail, v)}
+              />
+
+              {egressOptions.length > 0 ? (
+                <Select
+                  label="绑定独立出口（egressId）"
+                  placeholder="请选择独立出口"
+                  value={egressVal || undefined}
+                  options={egressOptions}
+                  disabled={loginRunning}
+                  onChange={(v) => set(loginEgressId, v)}
+                />
+              ) : null}
+
+              <Checkbox
+                label="无浏览器（手动粘贴回调）"
+                checked={noBrowserVal}
+                disabled={loginRunning}
+                onChange={(c) => set(loginNoBrowser, c)}
+              />
+
+              {loginFlow.status === 'error' && loginFlow.error ? (
+                <Callout tone="danger" title="登录失败" icon="error">
+                  <Text size="xs">{loginFlow.error}</Text>
+                </Callout>
+              ) : null}
+
+              {loginRunning ? (
+                <Stack gap="sm">
+                  <Row gap="xs" align="center">
+                    <Spinner label="登录进行中" labelHidden />
+                    <Text size="xs" weight="medium">
+                      {loginStatusText(loginFlow.status, loginFlow.noBrowser)}
+                    </Text>
+                  </Row>
+
+                  {loginFlow.authUrl ? (
+                    <Field label="授权链接（可复制）">
+                      <Code block>{loginFlow.authUrl}</Code>
+                    </Field>
+                  ) : null}
+
+                  {loginFlow.noBrowser && loginFlow.status === 'awaiting_paste' ? (
+                    <Stack gap="xs">
+                      <Input
+                        label="回调 URL 或授权码"
+                        placeholder="粘贴 http://127.0.0.1:.../?code=... 或授权码"
+                        value={callbackVal}
+                        onChange={(v) => set(loginCallbackInput, v)}
+                        onSubmit={() => void handleSubmitCallback()}
+                      />
+                      <Row gap="xs" align="center">
+                        <Button
+                          variant="solid"
+                          tone="accent"
+                          size="xs"
+                          disabled={!callbackVal.trim()}
+                          onPress={() => void handleSubmitCallback()}
+                        >
+                          提交回调
+                        </Button>
+                        <Button
+                          variant="outline"
+                          tone="danger"
+                          size="xs"
+                          onPress={() => void handleCancelLogin()}
+                        >
+                          取消
+                        </Button>
+                      </Row>
+                    </Stack>
+                  ) : (
+                    <Row gap="xs" align="center">
+                      <Button
+                        variant="outline"
+                        tone="danger"
+                        size="xs"
+                        onPress={() => void handleCancelLogin()}
+                      >
+                        取消
+                      </Button>
+                    </Row>
+                  )}
+                </Stack>
+              ) : (
+                <Row gap="xs" align="center">
+                  <Button
+                    variant="solid"
+                    tone="accent"
+                    size="xs"
+                    disabled={!emailVal.trim() || !egressVal.trim() || egressOptions.length === 0}
+                    onPress={() => void handleStartLogin()}
+                  >
+                    发起登录
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="xs"
+                    onPress={() => set(loginFormOpen, false)}
+                  >
+                    收起
+                  </Button>
+                </Row>
+              )}
+            </Stack>
+          </Card>
+        ) : null}
+
+        {state.accounts.length === 0 ? (
+          <EmptyState
+            icon="agent"
+            title="未找到已登录的 Janus 账号"
+            description="点击上方「+ 登录账号」完成 PKCE 登录，或在终端登录后点击重新扫描。"
+          >
+            <Button variant="outline" icon="refresh" onPress={() => void handleReloadAccounts()}>
+              重新扫描账号
+            </Button>
+          </EmptyState>
+        ) : selectionMode === 'single' ? (
+          <List label="已登录 Janus 账号">
+            {state.accounts.map((item) => {
+              const isSelected = item.account === state.selectedAccount
+              const isSwitchingHere = state.switchingTo === item.account
+              const poolInfo = pool ? pool.accountsByEmail[item.account] ?? null : null
+              const cached = state.cacheByAccount[item.account]
+              const cacheSuffix =
+                !isSelected && cached?.ok && cached.fiveHour
+                  ? ` · 缓存 5h ${formatPercent(cached.fiveHour.usedPercent)}`
+                  : ''
+              return (
+                <ListItem
+                  key={item.account}
+                  icon={isSelected ? 'check' : 'agent'}
+                  title={item.account}
+                  description={`${accountDescription(
+                    item.egressId,
+                    item.hasRefreshToken,
+                    item.expiresAtMs,
+                    poolInfo
+                  )}${cacheSuffix}`}
+                  current={isSelected}
+                  disabled={busy || isSelected}
+                  onPress={() => void handleSelectSingleAccount(item.account)}
+                >
+                  {isSwitchingHere ? (
+                    <Badge tone="accent">切换中</Badge>
+                  ) : poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
+                    <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
+                  ) : isSelected ? (
+                    <Badge tone="success">已选中</Badge>
+                  ) : (
+                    <Badge tone="neutral">切换</Badge>
+                  )}
+                </ListItem>
+              )
+            })}
+          </List>
+        ) : (
+          <Stack gap="xs">
+            {state.accounts.map((item) => {
+              const isInspected = item.account === state.selectedAccount
+              const isChecked = enabledSet.has(item.account)
+              const poolInfo = pool ? pool.accountsByEmail[item.account] ?? null : null
+              const conflictList = state.egressConflicts[item.account] ?? []
+              const poolIneligibleReason =
+                poolInfo && poolInfo.enabled && !poolInfo.independentEgressOk
+                  ? poolInfo.independentEgressReason || '独立出口异常'
+                  : null
+              const hasConflict = conflictList.length > 0 || Boolean(poolIneligibleReason)
+              const conflictMessage =
+                conflictList.length > 0 ? conflictList.join('；') : poolIneligibleReason || ''
+              const cached = state.cacheByAccount[item.account]
+
+              return (
+                <Box
+                  key={item.account}
+                  border={hasConflict ? 'danger' : isInspected ? 'accent' : true}
+                  radius="sm"
+                  padding="xs"
+                  background={isInspected ? 'card' : 'none'}
+                  gap="xs"
+                >
+                  <Row justify="between" align="center" gap="xs">
+                    <Checkbox
+                      label={item.account}
+                      checked={isChecked}
+                      disabled={Boolean(state.switchingTo) || (!isChecked && hasConflict)}
+                      onChange={(checked) => void handleTogglePoolAccount(item.account, checked)}
+                    />
+                    <Button
+                      size="xs"
+                      variant={isInspected ? 'solid' : 'ghost'}
+                      tone={isInspected ? 'accent' : 'neutral'}
+                      disabled={Boolean(state.switchingTo) || isInspected}
+                      onPress={() => void handleInspectAccount(item.account)}
+                    >
+                      {isInspected ? '当前查看' : '查看'}
+                    </Button>
+                  </Row>
+
+                  <Row gap="xs" align="center" wrap>
+                    <Badge tone={item.egressId ? 'neutral' : 'danger'}>
+                      {item.egressId ? `出口 ${item.egressId}` : '无出口'}
+                    </Badge>
+                    {poolInfo ? (
+                      <Badge tone={concurrencyTone(poolInfo.activeLeases, poolInfo.maxConcurrent)}>
+                        {`并发 ${poolInfo.activeLeases}/${poolInfo.maxConcurrent}`}
+                      </Badge>
+                    ) : null}
+                    {hasConflict ? <Badge tone="danger">出口冲突</Badge> : null}
+                    {poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
+                      <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
+                    ) : null}
+                    {!isInspected && cached?.ok && cached.fiveHour ? (
+                      <Text size="xs" muted>{`缓存 5h ${formatPercent(cached.fiveHour.usedPercent)}`}</Text>
+                    ) : null}
+                  </Row>
+
+                  {hasConflict ? (
+                    <Text size="xs" tone="danger">{conflictMessage}</Text>
+                  ) : null}
+                </Box>
+              )
+            })}
+          </Stack>
+        )}
+      </Stack>
+
+      <Separator />
+
+      {state.selectedAccount ? (
         <Card
           title={state.selectedAccount}
-          description={`仅轮询当前选中账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`}
+          description={`当前查看账号 · 仅轮询此 1 个账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`}
         >
           <Stack gap="md">
             <Row gap="xs" align="center" wrap>
-              <Badge tone="success">当前轮询</Badge>
+              <Badge tone="success">当前查看</Badge>
               {selectedPoolInfo ? (
                 <Badge tone={concurrencyTone(selectedPoolInfo.activeLeases, selectedPoolInfo.maxConcurrent)}>
                   {`本机并发 ${selectedPoolInfo.activeLeases}/${selectedPoolInfo.maxConcurrent}`}
@@ -293,7 +795,10 @@ export default function Panel() {
               {selectedPoolInfo && selectedPoolInfo.cooldownRemainingMs > 0 ? (
                 <Badge tone="warning">{`冷却 ${formatCooldownSec(selectedPoolInfo.cooldownRemainingMs)}`}</Badge>
               ) : null}
-              {poolMode === 'pool' && selectedPoolInfo && selectedPoolInfo.enabled && !selectedPoolInfo.independentEgressOk ? (
+              {selectionMode === 'pool' &&
+              selectedPoolInfo &&
+              selectedPoolInfo.enabled &&
+              !selectedPoolInfo.independentEgressOk ? (
                 <Badge tone="danger">独立出口异常</Badge>
               ) : null}
               {snap?.egressId ? (
@@ -302,7 +807,9 @@ export default function Panel() {
                   {snap.exitIp ? ` · ${snap.exitIp}` : ''}
                 </Badge>
               ) : null}
-              {snap?.status ? <Badge tone={snap.status === 'allowed' ? 'neutral' : 'danger'}>{snap.status}</Badge> : null}
+              {snap?.status ? (
+                <Badge tone={snap.status === 'allowed' ? 'neutral' : 'danger'}>{snap.status}</Badge>
+              ) : null}
             </Row>
 
             {cloud && (cloud.sessionsOk || cloud.devicesOk) ? (
@@ -334,90 +841,14 @@ export default function Panel() {
               <Box paddingY="xs">
                 <Text size="sm" muted>
                   {state.refreshing
-                    ? '正在通过锁出口拉取选中账号额度…'
+                    ? '正在通过锁出口拉取当前查看账号额度…'
                     : snap?.error || '暂无额度快照，点击右上角刷新。'}
                 </Text>
               </Box>
             )}
           </Stack>
         </Card>
-      )}
-
-      <Separator />
-
-      <Stack gap="sm">
-        <Row justify="between" align="center">
-          <Row gap="xs" align="center">
-            <Heading level={3}>账号切换</Heading>
-            {pool && poolMode === 'pool' ? (
-              <Badge tone="neutral">
-                {`池并发 ${pool.totalActiveLeases}/${pool.totalCapacity}`}
-              </Badge>
-            ) : null}
-          </Row>
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="refresh"
-            disabled={busy}
-            onPress={() => void handleReloadAccounts()}
-          >
-            重扫
-          </Button>
-        </Row>
-        <Text size="xs" muted>
-          {poolMode === 'pool'
-            ? '并发数与独立出口状态纯本地读取；点击其他账号仅更新默认活跃账号并只拉取新选中账号额度。'
-            : '点击其他账号会更新 HACHIMI active-account.json，并只拉取新选中账号的额度。'}
-        </Text>
-        {state.accounts.length === 0 ? (
-          <Text size="xs" muted>暂无账号。</Text>
-        ) : (
-          <List label="已登录 Janus 账号">
-            {state.accounts.map((item) => {
-              const isSelected = item.account === state.selectedAccount
-              const isSwitchingHere = state.switchingTo === item.account
-              const poolInfo = pool ? pool.accountsByEmail[item.account] ?? null : null
-              const cached = state.cacheByAccount[item.account]
-              const cacheSuffix =
-                !isSelected && cached?.ok && cached.fiveHour
-                  ? ` · 缓存 5h ${formatPercent(cached.fiveHour.usedPercent)}`
-                  : ''
-              const hasEgressIssue =
-                poolMode === 'pool' && Boolean(poolInfo && poolInfo.enabled && !poolInfo.independentEgressOk)
-              return (
-                <ListItem
-                  key={item.account}
-                  icon={isSelected ? 'check' : 'agent'}
-                  title={item.account}
-                  description={`${accountDescription(
-                    item.egressId,
-                    item.hasRefreshToken,
-                    item.expiresAtMs,
-                    poolInfo,
-                    poolMode
-                  )}${cacheSuffix}`}
-                  current={isSelected}
-                  disabled={busy || isSelected}
-                  onPress={() => void handleSelectAccount(item.account)}
-                >
-                  {isSwitchingHere ? (
-                    <Badge tone="accent">切换中</Badge>
-                  ) : hasEgressIssue ? (
-                    <Badge tone="danger">出口异常</Badge>
-                  ) : poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
-                    <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
-                  ) : isSelected ? (
-                    <Badge tone="success">已选中</Badge>
-                  ) : (
-                    <Badge tone="neutral">切换</Badge>
-                  )}
-                </ListItem>
-              )
-            })}
-          </List>
-        )}
-      </Stack>
+      ) : null}
     </Stack>
   )
 }

@@ -579,9 +579,34 @@ function defaultOpenUrl(url: string): void {
 }
 
 function defaultPromptInput(promptText: string): Promise<string> {
-  return new Promise((resolvePrompt) => {
+  return new Promise((resolvePrompt, rejectPrompt) => {
+    let settled = false;
+    const isTty = Boolean(process.stdin.isTTY);
+    if (!isTty) {
+      process.stderr.write(promptText);
+      const rl = createInterface({ input: process.stdin, terminal: false });
+      rl.once('line', (line) => {
+        if (settled) return;
+        settled = true;
+        rl.close();
+        resolvePrompt(line);
+      });
+      rl.once('close', () => {
+        if (settled) return;
+        settled = true;
+        rejectPrompt(new Error('OAuth callback input aborted (stdin closed)'));
+      });
+      return;
+    }
     const rl = createInterface({ input: process.stdin, output: process.stderr });
+    rl.once('close', () => {
+      if (settled) return;
+      settled = true;
+      rejectPrompt(new Error('OAuth callback input aborted (stdin closed)'));
+    });
     rl.question(promptText, (answer) => {
+      if (settled) return;
+      settled = true;
       rl.close();
       resolvePrompt(answer);
     });
@@ -712,6 +737,7 @@ export async function loginViaPkce({
       const authUrl = buildAuthUrl(redirectUri);
       onOutput('Open this URL in a browser to complete Google OAuth:');
       onOutput(authUrl.toString());
+      onOutput(`AUTH_URL=${authUrl.toString()}`);
       onOutput('After approving, paste the full redirect URL (http://127.0.0.1:...) or bare authorization code below.');
       const pasted = await raceWithSignal(promptInput('Redirect URL or code: '), signal);
       code = parsePkceCallbackInput(pasted, state);
@@ -781,6 +807,7 @@ export async function loginViaPkce({
 
       onOutput(`Opening browser for Google OAuth (${acct})...`);
       onOutput(authUrl.toString());
+      onOutput(`AUTH_URL=${authUrl.toString()}`);
       await openUrl(authUrl.toString());
 
       const timer = setTimeout(() => {

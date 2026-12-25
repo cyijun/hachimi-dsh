@@ -98,9 +98,13 @@ export function formatAccountsMarkdown({
     configAccount,
   });
 
+  const modeLabel = poolStatus.mode === 'pool' ? '多选并发池' : '单选单账号';
   const lines = [
     '### Hachimi Accounts',
-    `- Pool mode: \`${poolStatus.mode}\` (default max concurrent: \`${poolStatus.defaultMaxConcurrent}\`, active leases: \`${poolStatus.totalActiveLeases}/${poolStatus.totalCapacity}\`)`,
+    `- Pool mode: \`${poolStatus.mode}\` (${modeLabel}, default max concurrent: \`${poolStatus.defaultMaxConcurrent}\`, active leases: \`${poolStatus.totalActiveLeases}/${poolStatus.totalCapacity}\`)`,
+    ...(Array.isArray(poolStatus.enabledAccounts) && poolStatus.enabledAccounts.length > 0
+      ? [`- Pool enabled accounts (${poolStatus.enabledAccounts.length}): ${poolStatus.enabledAccounts.map((e) => `\`${e}\``).join(', ')}`]
+      : []),
     `- Active account: \`${active || 'none'}\``,
     `- Session bound account: \`${sessionAccount || 'unbound'}\``,
     `- Effective session account: \`${effective || 'none'}\``,

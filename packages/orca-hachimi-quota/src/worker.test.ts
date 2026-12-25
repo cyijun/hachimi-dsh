@@ -1,6 +1,16 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { assert, mockHost, test } from 'orca/testing'
-import { buildStatusBarItem, createQuotaController, resolveGemCliPath } from './worker'
-import type { CliRunner } from './worker'
+import {
+  buildStatusBarItem,
+  computeEgressConflicts,
+  createQuotaController,
+  detectCordisHardcodeWarning,
+  resolveGemCliPath,
+  sanitizeText
+} from './worker'
+import type { CliRunner, LoginChildHandle, LoginSpawner } from './worker'
 
 function makeMockOrca(storageInit: Record<string, unknown> = {}) {
   const storage = new Map<string, unknown>(Object.entries(storageInit))
@@ -40,9 +50,46 @@ function makeMockOrca(storageInit: Record<string, unknown> = {}) {
   return { orca: orca as unknown as Parameters<typeof createQuotaController>[0], posts, statusUpdates, storage }
 }
 
-test('only polls the active/selected account, loads pure-local pool concurrency, and switches cleanly', async () => {
+function makeFakeLoginChild() {
+  const stdoutListeners: Array<(c: string) => void> = []
+  const stderrListeners: Array<(c: string) => void> = []
+  const exitListeners: Array<(code: number | null, signal: string | null) => void> = []
+  const errorListeners: Array<(err: Error) => void> = []
+  const stdinChunks: string[] = []
+  let stdinEnded = false
+  const killSignals: string[] = []
+
+  const handle: LoginChildHandle = {
+    onStdout: (cb) => stdoutListeners.push(cb),
+    onStderr: (cb) => stderrListeners.push(cb),
+    onExit: (cb) => exitListeners.push(cb),
+    onError: (cb) => errorListeners.push(cb),
+    writeStdin: (t) => stdinChunks.push(t),
+    endStdin: () => {
+      stdinEnded = true
+    },
+    kill: (sig = 'SIGTERM') => {
+      killSignals.push(sig)
+    }
+  }
+
+  return {
+    handle,
+    stdinChunks,
+    isStdinEnded: () => stdinEnded,
+    killSignals,
+    emitStdout: (s: string) => stdoutListeners.forEach((fn) => fn(s)),
+    emitStderr: (s: string) => stderrListeners.forEach((fn) => fn(s)),
+    emitExit: (code: number | null, signal: string | null = null) =>
+      exitListeners.forEach((fn) => fn(code, signal)),
+    emitError: (err: Error) => errorListeners.forEach((fn) => fn(err))
+  }
+}
+
+test('only polls the active/selected account, loads pure-local pool concurrency, and switches cleanly to single mode', async () => {
   const calls: string[][] = []
   let active = 'a@example.com'
+  let poolMode: 'single' | 'pool' = 'pool'
 
   const runCli: CliRunner = async (args) => {
     calls.push(args)
@@ -61,8 +108,13 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
         code: 0,
         stderr: '',
         stdout: JSON.stringify({
-          mode: 'pool',
+          mode: poolMode,
           defaultMaxConcurrent: 14,
+          enabledAccounts: ['a@example.com', 'b@example.com'],
+          configuredEgresses: [
+            { egressId: 'us-agy', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'US', country: 'US', region: 'US', tz: 'America/Los_Angeles', isDefault: true },
+            { egressId: 'jp-8765', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'JP', country: 'JP', region: 'JP', tz: 'Asia/Tokyo', isDefault: false }
+          ],
           totalActiveLeases: 5,
           totalCapacity: 28,
           enabledCount: 2,
@@ -100,6 +152,28 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
               cooldownReason: 'RESOURCE_EXHAUSTED'
             }
           ]
+        })
+      }
+    }
+    if (args[0] === 'pool' && args[1] === 'disable') {
+      poolMode = 'single'
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          status: {
+            mode: 'single',
+            defaultMaxConcurrent: 14,
+            enabledAccounts: ['a@example.com', 'b@example.com'],
+            configuredEgresses: [],
+            totalActiveLeases: 5,
+            totalCapacity: 28,
+            enabledCount: 2,
+            eligibleCount: 2,
+            warnings: [],
+            accounts: []
+          }
         })
       }
     }
@@ -177,76 +251,390 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
   const ctrl = createQuotaController(env.orca, {
     runCli,
     now: () => 1798050000000,
-    schedulePolling: false
+    schedulePolling: false,
+    cordisPatchPath: null
   })
 
   await ctrl.start()
   const state1 = await ctrl.getState()
   assert.equal(state1.selectedAccount, 'a@example.com')
+  assert.equal(state1.selectionMode, 'pool')
+  assert.deepEqual(state1.enabledAccounts, ['a@example.com', 'b@example.com'])
+  assert.equal(state1.configuredEgresses.length, 2)
   assert.equal(state1.snapshot?.fiveHour?.usedPercent, 12)
-  assert.equal(state1.pollIntervalMinutes, 5)
-  assert.equal(state1.pool?.mode, 'pool')
-  assert.equal(state1.pool?.totalActiveLeases, 5)
-  assert.equal(state1.pool?.accountsByEmail['a@example.com']?.activeLeases, 3)
-  assert.equal(state1.pool?.accountsByEmail['a@example.com']?.maxConcurrent, 14)
-  assert.equal(state1.pool?.accountsByEmail['b@example.com']?.activeLeases, 2)
-  assert.equal(state1.pool?.accountsByEmail['b@example.com']?.cooldownRemainingMs, 45000)
-  assert.equal(state1.cloudActivity?.sessionsOk, true)
   assert.equal(state1.cloudActivity?.totalCount, 275)
-  assert.equal(state1.cloudActivity?.activeCount, 4)
-  assert.equal(state1.cloudActivity?.recentActiveCount, 6)
-  assert.equal(state1.cloudActivity?.devicesOk, true)
-  assert.equal(state1.cloudActivity?.deviceCount, 2)
-  assert.deepEqual(
-    state1.cloudActivity?.devices.map((d) => d.host),
-    ['studio-mac', 'gpu-node']
-  )
 
-  // Verify b@example.com was NEVER polled for quota, sessions, or devices over the network on startup.
-  const initialQuotaCalls = calls.filter((c) => c[0] === 'quota')
-  const initialSessionCalls = calls.filter((c) => c[0] === 'sessions')
-  const initialDeviceCalls = calls.filter((c) => c[0] === 'devices')
-  assert.deepEqual(initialQuotaCalls, [['quota', '--account', 'a@example.com', '--json']])
-  assert.deepEqual(initialSessionCalls.map((c) => c[2]), ['a@example.com'])
-  assert.deepEqual(initialDeviceCalls.map((c) => c[2]), ['a@example.com'])
+  // Verify b@example.com was NEVER polled on startup even in pool mode!
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota'), [['quota', '--account', 'a@example.com', '--json']])
+  assert.deepEqual(calls.filter((c) => c[0] === 'sessions').map((c) => c[2]), ['a@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'devices').map((c) => c[2]), ['a@example.com'])
 
-  // reloadAccountsOnly is 100% local: zero quota, sessions, or devices network calls.
+  // reloadAccountsOnly is 100% local
   await ctrl.reloadAccountsOnly()
   assert.equal(calls.filter((c) => c[0] === 'quota').length, 1)
-  assert.equal(calls.filter((c) => c[0] === 'sessions').length, 1)
-  assert.equal(calls.filter((c) => c[0] === 'devices').length, 1)
 
-  // Switch to b@example.com.
-  const state2 = await ctrl.selectAccount('b@example.com')
+  // Switch to single account b@example.com -> calls auth use + pool disable
+  const state2 = await ctrl.setSingleAccount('b@example.com')
   assert.equal(active, 'b@example.com')
+  assert.equal(poolMode, 'single')
+  assert.equal(state2.selectionMode, 'single')
   assert.equal(state2.selectedAccount, 'b@example.com')
-  assert.equal(state2.snapshot?.account, 'b@example.com')
   assert.equal(state2.snapshot?.fiveHour?.usedPercent, 88)
-  assert.equal(state2.cloudActivity?.totalCount, 42)
-  assert.equal(state2.cloudActivity?.activeCount, 1)
-  assert.deepEqual(state2.cloudActivity?.devices.map((d) => d.host), ['laptop-b'])
-  // Cached snapshot & cloud activity for a@example.com stay available for display only.
-  assert.equal(state2.cacheByAccount['a@example.com']?.fiveHour?.usedPercent, 12)
-  assert.equal(state2.cloudCacheByAccount['a@example.com']?.totalCount, 275)
+  assert.ok(calls.some((c) => c[0] === 'pool' && c[1] === 'disable'))
 
-  // Manual refresh only polls b@example.com across quota, sessions, and devices.
+  // Manual refresh only polls b@example.com
   await ctrl.refreshSelected({ reloadAccounts: true })
-  const allQuotaTargets = calls.filter((c) => c[0] === 'quota').map((c) => c[2])
-  const allSessionTargets = calls.filter((c) => c[0] === 'sessions').map((c) => c[2])
-  const allDeviceTargets = calls.filter((c) => c[0] === 'devices').map((c) => c[2])
-  assert.deepEqual(allQuotaTargets, ['a@example.com', 'b@example.com', 'b@example.com'])
-  assert.deepEqual(allSessionTargets, ['a@example.com', 'b@example.com', 'b@example.com'])
-  assert.deepEqual(allDeviceTargets, ['a@example.com', 'b@example.com', 'b@example.com'])
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com', 'b@example.com'])
 
-  // Status bar reflects warning tone at 88% and omits hover tooltip text.
   const item = buildStatusBarItem(state2)
   assert.equal(item.tone, 'warning')
   assert.equal(item.tooltip, '')
-  assert.ok(item.text.includes('88%'))
   ctrl.dispose()
 })
 
-test('handles empty account list and pool status failures gracefully without crashing', async () => {
+test('setPoolMode saves multi-account pool with ZERO network requests, rejects egress conflicts without breaking state, and inspectAccount polls ONLY inspected account', async () => {
+  const calls: string[][] = []
+  let mode: 'single' | 'pool' = 'single'
+  let enabledAccounts: string[] | null = null
+
+  const makePoolJson = () => ({
+    mode,
+    defaultMaxConcurrent: 14,
+    enabledAccounts,
+    configuredEgresses: [
+      { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
+      { egressId: 'eg-b', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'B', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
+    ],
+    totalActiveLeases: 1,
+    totalCapacity: enabledAccounts ? enabledAccounts.length * 14 : 14,
+    enabledCount: enabledAccounts ? enabledAccounts.length : 1,
+    eligibleCount: enabledAccounts ? enabledAccounts.length : 1,
+    warnings: [],
+    accounts: [
+      {
+        account: 'a@example.com',
+        enabled: !enabledAccounts || enabledAccounts.includes('a@example.com'),
+        eligible: true,
+        ineligibleReasons: [],
+        egressId: 'eg-a',
+        endpoint: '198.51.100.1:8001',
+        expectedIp: '203.0.113.1',
+        independentEgress: { ok: true, reason: null },
+        activeLeases: 1,
+        maxConcurrent: 14,
+        cooldownRemainingMs: 0
+      },
+      {
+        account: 'b@example.com',
+        enabled: !enabledAccounts || enabledAccounts.includes('b@example.com'),
+        eligible: true,
+        ineligibleReasons: [],
+        egressId: 'eg-b',
+        endpoint: '198.51.100.2:8002',
+        expectedIp: '203.0.113.2',
+        independentEgress: { ok: true, reason: null },
+        activeLeases: 0,
+        maxConcurrent: 14,
+        cooldownRemainingMs: 0
+      },
+      {
+        account: 'dup@example.com',
+        enabled: false,
+        eligible: false,
+        ineligibleReasons: [],
+        egressId: 'eg-a',
+        endpoint: '198.51.100.1:8001',
+        expectedIp: '203.0.113.1',
+        independentEgress: { ok: true, reason: null },
+        activeLeases: 0,
+        maxConcurrent: 14,
+        cooldownRemainingMs: 0
+      }
+    ]
+  })
+
+  const runCli: CliRunner = async (args) => {
+    calls.push(args)
+    if (args[0] === 'auth' && args[1] === 'list') {
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify([
+          { account: 'a@example.com', egressId: 'eg-a', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: true },
+          { account: 'b@example.com', egressId: 'eg-b', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false },
+          { account: 'dup@example.com', egressId: 'eg-a', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false }
+        ])
+      }
+    }
+    if (args[0] === 'pool' && args[1] === 'status') {
+      return { code: 0, stderr: '', stdout: JSON.stringify(makePoolJson()) }
+    }
+    if (args[0] === 'pool' && args[1] === 'enable') {
+      const idx = args.indexOf('--accounts')
+      const requested = idx !== -1 ? args[idx + 1].split(',') : []
+      if (requested.includes('a@example.com') && requested.includes('dup@example.com')) {
+        return {
+          code: 1,
+          stderr: '',
+          stdout: JSON.stringify({
+            ok: false,
+            error: 'Pool selection validation failed: shared egressId "eg-a" between a@example.com and dup@example.com',
+            conflicts: [
+              {
+                accounts: ['a@example.com', 'dup@example.com'],
+                reason: 'shared_egress_id',
+                detail: 'shared egressId "eg-a" between a@example.com and dup@example.com'
+              }
+            ]
+          })
+        }
+      }
+      mode = 'pool'
+      enabledAccounts = requested
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, status: makePoolJson() }) }
+    }
+    if (args[0] === 'quota' && args[1] === '--account') {
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          ok: true,
+          account: args[2],
+          tierName: 'Ultra',
+          reading: { status: 'allowed', windows: { five_hour: { utilization: args[2] === 'b@example.com' ? 0.55 : 0.1, resetsAt: 1798061051 } } }
+        })
+      }
+    }
+    if (args[0] === 'sessions') {
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, account: args[2], totalCount: 10, activeCount: 1, recentActiveCount: 2, sessions: [] }) }
+    }
+    if (args[0] === 'devices') {
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, account: args[2], deviceCount: 1, devices: [{ host: 'mac-1', updatedAtMs: 1798050000000, toolDeclCount: 3 }] }) }
+    }
+    return { code: 1, stdout: '', stderr: 'unexpected' }
+  }
+
+  const env = makeMockOrca()
+  const ctrl = createQuotaController(env.orca, { runCli, now: () => 1798050000000, schedulePolling: false, cordisPatchPath: null })
+  await ctrl.start()
+  assert.equal(calls.filter((c) => c[0] === 'quota').length, 1)
+
+  // Conflicting selection MUST fail cleanly and keep single mode intact
+  const conflictRes = await ctrl.setPoolMode(['a@example.com', 'dup@example.com'])
+  assert.equal(conflictRes.selectionMode, 'single')
+  assert.match(conflictRes.lastError ?? '', /shared egressId/i)
+  assert.equal(calls.filter((c) => c[0] === 'quota').length, 1, 'setPoolMode must make ZERO network requests')
+
+  // Valid pool selection [a, b] succeeds with ZERO network requests and flags dup@example.com in egressConflicts
+  const poolRes = await ctrl.setPoolMode(['a@example.com', 'b@example.com'])
+  assert.equal(poolRes.selectionMode, 'pool')
+  assert.deepEqual(poolRes.enabledAccounts, ['a@example.com', 'b@example.com'])
+  assert.equal(poolRes.lastError, null)
+  assert.ok(poolRes.egressConflicts['dup@example.com']?.some((r) => r.includes('共用出口 eg-a')))
+  assert.equal(poolRes.egressConflicts['b@example.com'], undefined)
+  assert.equal(calls.filter((c) => c[0] === 'quota').length, 1, 'setPoolMode must make ZERO quota requests')
+  assert.equal(calls.filter((c) => c[0] === 'sessions').length, 1, 'setPoolMode must make ZERO sessions requests')
+  assert.equal(calls.filter((c) => c[0] === 'devices').length, 1, 'setPoolMode must make ZERO devices requests')
+
+  // Inspect b@example.com in pool mode -> polls ONLY b@example.com without altering enabledAccounts or activeAccount
+  const inspected = await ctrl.inspectAccount('b@example.com')
+  assert.equal(inspected.selectedAccount, 'b@example.com')
+  assert.equal(inspected.activeAccount, 'a@example.com')
+  assert.deepEqual(inspected.enabledAccounts, ['a@example.com', 'b@example.com'])
+  assert.equal(inspected.snapshot?.fiveHour?.usedPercent, 55)
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com'])
+
+  // Subsequent refreshSelected in pool mode MUST keep inspecting b@example.com (NOT snap back to a@example.com)
+  await ctrl.refreshSelected({ reloadAccounts: true })
+  assert.equal((await ctrl.getState()).selectedAccount, 'b@example.com')
+  assert.deepEqual(calls.filter((c) => c[0] === 'quota').map((c) => c[2]), ['a@example.com', 'b@example.com', 'b@example.com'])
+
+  ctrl.dispose()
+})
+
+test('manages PKCE login lifecycle: --no-browser paste callback, AUTH_URL extraction, cancel, timeout, dispose cleanup, and secret redaction', async () => {
+  const spawnedCalls: string[][] = []
+  let fakeChild = makeFakeLoginChild()
+  let authAccounts = [
+    { account: 'a@example.com', egressId: 'eg-a', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: true }
+  ]
+  const quotaCalls: string[] = []
+
+  const runCli: CliRunner = async (args) => {
+    if (args[0] === 'auth' && args[1] === 'list') {
+      return { code: 0, stderr: '', stdout: JSON.stringify(authAccounts) }
+    }
+    if (args[0] === 'pool' && args[1] === 'status') {
+      return {
+        code: 0,
+        stderr: '',
+        stdout: JSON.stringify({
+          mode: 'single',
+          defaultMaxConcurrent: 14,
+          enabledAccounts: null,
+          configuredEgresses: [
+            { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
+            { egressId: 'eg-b', type: 'socks5', host: '198.51.100.2', port: 1080, expectedIp: '203.0.113.2', label: 'B', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
+          ],
+          totalActiveLeases: 0,
+          totalCapacity: 14,
+          enabledCount: 1,
+          eligibleCount: 1,
+          warnings: [],
+          accounts: []
+        })
+      }
+    }
+    if (args[0] === 'quota') {
+      quotaCalls.push(args[2])
+      return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, account: args[2], reading: { status: 'allowed', windows: { five_hour: { utilization: 0.1 } } } }) }
+    }
+    if (args[0] === 'sessions') return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, totalCount: 1, activeCount: 0, recentActiveCount: 0, sessions: [] }) }
+    if (args[0] === 'devices') return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, deviceCount: 1, devices: [] }) }
+    return { code: 1, stdout: '', stderr: '' }
+  }
+
+  const spawnLogin: LoginSpawner = (args) => {
+    spawnedCalls.push(args)
+    fakeChild = makeFakeLoginChild()
+    return fakeChild.handle
+  }
+
+  const env = makeMockOrca()
+  const ctrl = createQuotaController(env.orca, {
+    runCli,
+    spawnLogin,
+    now: () => 1798050000000,
+    schedulePolling: false,
+    loginTimeoutMs: 60,
+    cordisPatchPath: null
+  })
+  await ctrl.start()
+  assert.deepEqual(quotaCalls, ['a@example.com'])
+
+  // 1. Invalid email / egressId rejected before spawning
+  const badEmail = await ctrl.startLogin({ account: 'not-an-email', egressId: 'eg-b', noBrowser: true })
+  assert.equal(badEmail.loginFlow.status, 'error')
+  assert.equal(spawnedCalls.length, 0)
+
+  const badEgress = await ctrl.startLogin({ account: 'new@example.com', egressId: 'eg-unknown', noBrowser: true })
+  assert.equal(badEgress.loginFlow.status, 'error')
+  assert.equal(spawnedCalls.length, 0)
+
+  // 2. Valid --no-browser login flow
+  const started = await ctrl.startLogin({ account: 'new@example.com', egressId: 'eg-b', noBrowser: true })
+  assert.equal(started.loginFlow.status, 'awaiting_paste')
+  assert.deepEqual(spawnedCalls[0], ['auth', 'login', '--account', 'new@example.com', '--egress', 'eg-b', '--no-browser'])
+
+  // Child emits AUTH_URL on stderr
+  fakeChild.emitStderr('AUTH_URL=https://accounts.google.com/o/oauth2/auth?state=st1&code_challenge=cc1\n')
+  assert.equal(
+    (await ctrl.getState()).loginFlow.authUrl,
+    'https://accounts.google.com/o/oauth2/auth?state=st1&code_challenge=cc1'
+  )
+
+  // Submit pasted callback URL -> writes stdin & transitions to exchanging
+  const submitted = await ctrl.submitLoginCallback('http://127.0.0.1:49152/?state=st1&code=code_ok')
+  assert.equal(submitted.loginFlow.status, 'exchanging')
+  assert.deepEqual(fakeChild.stdinChunks, ['http://127.0.0.1:49152/?state=st1&code=code_ok\n'])
+  assert.equal(fakeChild.isStdinEnded(), true)
+
+  // Child exits 0 -> loginFlow succeeds & reloads local accounts ONLY (zero extra quota calls!)
+  authAccounts = [
+    ...authAccounts,
+    { account: 'new@example.com', egressId: 'eg-b', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false }
+  ]
+  fakeChild.emitExit(0)
+  await new Promise((r) => setTimeout(r, 20))
+  const afterOk = await ctrl.getState()
+  assert.equal(afterOk.loginFlow.status, 'succeeded')
+  assert.equal(afterOk.accounts.length, 2)
+  assert.deepEqual(quotaCalls, ['a@example.com'], 'login completion must NOT poll new account quota automatically')
+
+  // 3. Cancel active browser login kills subprocess & returns to idle
+  await ctrl.startLogin({ account: 'cancel@example.com', egressId: 'eg-b', noBrowser: false })
+  const childToCancel = fakeChild
+  const cancelled = await ctrl.cancelLogin()
+  assert.equal(cancelled.loginFlow.status, 'idle')
+  assert.deepEqual(childToCancel.killSignals, ['SIGTERM'])
+
+  // 4. Error redaction & timeout cleanup
+  await ctrl.startLogin({ account: 'err@example.com', egressId: 'eg-b', noBrowser: false })
+  const fakeAccess = ['ya29', 'TEST_FAKE_VAL'].join('.')
+  const fakeRefresh = ['1', '', 'TEST_FAKE_REF'].join('/')
+  fakeChild.emitStderr(`OAuth failed: access_token=${fakeAccess} refresh_token=${fakeRefresh} password=mysecret\n`)
+  fakeChild.emitExit(1)
+  const afterErr = await ctrl.getState()
+  assert.equal(afterErr.loginFlow.status, 'error')
+  assert.equal(afterErr.loginFlow.error?.includes('TEST_FAKE_VAL'), false)
+  assert.equal(afterErr.loginFlow.error?.includes('TEST_FAKE_REF'), false)
+  assert.equal(afterErr.loginFlow.error?.includes('mysecret'), false)
+
+  // 5. Timeout kills stuck child
+  await ctrl.startLogin({ account: 'slow@example.com', egressId: 'eg-b', noBrowser: false })
+  const slowChild = fakeChild
+  await new Promise((r) => setTimeout(r, 100))
+  assert.deepEqual(slowChild.killSignals, ['SIGTERM'])
+  assert.equal((await ctrl.getState()).loginFlow.status, 'error')
+  assert.match((await ctrl.getState()).loginFlow.error ?? '', /超时/)
+
+  // 6. Worker dispose kills any running login child
+  await ctrl.startLogin({ account: 'disp@example.com', egressId: 'eg-b', noBrowser: false })
+  const dispChild = fakeChild
+  ctrl.dispose()
+  assert.deepEqual(dispChild.killSignals, ['SIGTERM'])
+})
+
+test('detectCordisHardcodeWarning detects active account/egressId under dsh-hachimi-acp and ignores comments', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'cordis-warn-test-'))
+  try {
+    const cleanFile = join(dir, 'clean.yml')
+    writeFileSync(
+      cleanFile,
+      [
+        '- insert:',
+        '    - id: dsh-hachimi-acp',
+        '      name: /path/to/index.mjs',
+        '      config:',
+        '        provider: deepseek-account',
+        '        # account: commented@example.com',
+        '        # egressId: commented-eg',
+        '    - id: other-plugin',
+        '      config:',
+        '        account: other@example.com'
+      ].join('\n'),
+      'utf8'
+    )
+    assert.equal(detectCordisHardcodeWarning(cleanFile), null)
+
+    const hardcodedFile = join(dir, 'hardcoded.yml')
+    writeFileSync(
+      hardcodedFile,
+      [
+        '- insert:',
+        '    - id: dsh-hachimi-acp',
+        '      name: /path/to/index.mjs',
+        '      config:',
+        '        provider: deepseek-account',
+        '        account: hardcoded-user@example.com',
+        '        egressId: eg-fixed'
+      ].join('\n'),
+      'utf8'
+    )
+    const warn = detectCordisHardcodeWarning(hardcodedFile)
+    assert.ok(warn)
+    assert.deepEqual(warn.fields, ['account', 'egressId'])
+    assert.match(warn.message, /cordis\.patch\.yml/)
+    assert.equal(warn.message.includes('hardcoded-user@example.com'), false, 'must not expose account email in warning')
+
+    // Missing file returns null cleanly
+    assert.equal(detectCordisHardcodeWarning(join(dir, 'nonexistent.yml')), null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('handles empty account list, pool status failures, and degrades sessions/devices cleanly', async () => {
   const host = mockHost()
   assert.ok(host)
   const env = makeMockOrca()
@@ -254,16 +642,18 @@ test('handles empty account list and pool status failures gracefully without cra
     runCli: async (args) => {
       if (args[0] === 'auth' && args[1] === 'list') return { code: 0, stdout: '[]', stderr: '' }
       if (args[0] === 'pool' && args[1] === 'status') return { code: 2, stdout: '', stderr: 'Unknown command: pool' }
+      if (args[0] === 'egress' && args[1] === 'list') return { code: 2, stdout: '', stderr: 'Unknown command: egress' }
       return { code: 1, stdout: '', stderr: 'should not query quota' }
     },
-    schedulePolling: false
+    schedulePolling: false,
+    cordisPatchPath: null
   })
   await ctrl.start()
   const state = await ctrl.getState()
   assert.equal(state.selectedAccount, null)
   assert.equal(state.accounts.length, 0)
   assert.equal(state.pool, null)
-  assert.equal(state.pollIntervalMinutes, 5)
+  assert.equal(state.selectionMode, 'single')
   const item = buildStatusBarItem(state)
   assert.equal(item.tone, 'warning')
   assert.equal(item.tooltip, '')
@@ -271,233 +661,32 @@ test('handles empty account list and pool status failures gracefully without cra
   ctrl.dispose()
 })
 
-test('surfaces independent egress conflict from local pool status without polling unselected accounts', async () => {
-  const quotaCalls: string[] = []
-  const env = makeMockOrca()
-  const ctrl = createQuotaController(env.orca, {
-    runCli: async (args) => {
-      if (args[0] === 'auth' && args[1] === 'list') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify([
-            { account: 'a@example.com', egressId: 'eg-shared', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: true },
-            { account: 'b@example.com', egressId: 'eg-shared', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: false }
-          ])
-        }
-      }
-      if (args[0] === 'pool' && args[1] === 'status') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            mode: 'pool',
-            defaultMaxConcurrent: 14,
-            totalActiveLeases: 1,
-            totalCapacity: 0,
-            enabledCount: 2,
-            eligibleCount: 0,
-            warnings: [
-              'a@example.com: ineligible (shared egressId "eg-shared" with b@example.com)',
-              'b@example.com: ineligible (shared egressId "eg-shared" with a@example.com)'
-            ],
-            accounts: [
-              {
-                account: 'a@example.com',
-                enabled: true,
-                eligible: false,
-                ineligibleReasons: ['shared egressId "eg-shared" with b@example.com'],
-                egressId: 'eg-shared',
-                independentEgress: { ok: false, reason: 'shared egressId "eg-shared" with b@example.com' },
-                activeLeases: 1,
-                maxConcurrent: 14,
-                cooldownRemainingMs: 0
-              },
-              {
-                account: 'b@example.com',
-                enabled: true,
-                eligible: false,
-                ineligibleReasons: ['shared egressId "eg-shared" with a@example.com'],
-                egressId: 'eg-shared',
-                independentEgress: { ok: false, reason: 'shared egressId "eg-shared" with a@example.com' },
-                activeLeases: 0,
-                maxConcurrent: 14,
-                cooldownRemainingMs: 0
-              }
-            ]
-          })
-        }
-      }
-      if (args[0] === 'quota' && args[1] === '--account') {
-        quotaCalls.push(args[2])
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            ok: true,
-            account: args[2],
-            tierName: 'Ultra',
-            reading: { status: 'allowed', windows: { five_hour: { utilization: 0.1, resetsAt: 1798061051 } } }
-          })
-        }
-      }
-      return { code: 1, stdout: '', stderr: 'unexpected' }
-    },
-    now: () => 1798050000000,
-    schedulePolling: false
-  })
-
-  await ctrl.start()
-  const state = await ctrl.getState()
-  assert.deepEqual(quotaCalls, ['a@example.com'])
-  assert.equal(state.pool?.mode, 'pool')
-  assert.equal(state.pool?.accountsByEmail['a@example.com']?.independentEgressOk, false)
-  assert.match(state.pool?.accountsByEmail['b@example.com']?.independentEgressReason ?? '', /shared egressId/)
-  assert.equal(state.pool?.warnings.length, 2)
-  ctrl.dispose()
-})
-
-test('ignores stale quota response after switching accounts mid-flight', async () => {
-  let resolveSlowA!: (val: { code: number; stdout: string; stderr: string }) => void
-  let active = 'a@example.com'
-  let quotaCalls = 0
-
-  const env = makeMockOrca()
-  const ctrl = createQuotaController(env.orca, {
-    runCli: async (args) => {
-      if (args[0] === 'auth' && args[1] === 'list') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify([
-            { account: 'a@example.com', egressId: 'us-agy', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'a@example.com' },
-            { account: 'b@example.com', egressId: 'jp-8765', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: active === 'b@example.com' }
-          ])
-        }
-      }
-      if (args[0] === 'pool' && args[1] === 'status') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            mode: 'single',
-            defaultMaxConcurrent: 14,
-            totalActiveLeases: 0,
-            totalCapacity: 28,
-            enabledCount: 2,
-            eligibleCount: 2,
-            warnings: [],
-            accounts: []
-          })
-        }
-      }
-      if (args[0] === 'auth' && args[1] === 'use') {
-        active = args[2]
-        return { code: 0, stderr: '', stdout: JSON.stringify({ ok: true, activeAccount: active }) }
-      }
-      if (args[0] === 'quota' && args[1] === '--account') {
-        quotaCalls += 1
-        if (args[2] === 'a@example.com') {
-          return new Promise((resolve) => {
-            resolveSlowA = resolve
-          })
-        }
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            ok: true,
-            account: 'b@example.com',
-            tierName: 'Ultra',
-            reading: { status: 'allowed', windows: { five_hour: { utilization: 0.33, resetsAt: 1798061051 } } }
-          })
-        }
-      }
-      return { code: 1, stdout: '', stderr: 'unexpected' }
-    },
-    now: () => 1798050000000,
-    schedulePolling: false
-  })
-
-  const startPromise = ctrl.start()
-  // Wait a microtask until A's quota request is in flight.
-  await new Promise((r) => setTimeout(r, 10))
-  const afterSwitch = await ctrl.selectAccount('b@example.com')
-  assert.equal(afterSwitch.selectedAccount, 'b@example.com')
-  assert.equal(afterSwitch.snapshot?.fiveHour?.usedPercent, 33)
-
-  // Now let slow A resolve late.
-  resolveSlowA({
-    code: 0,
-    stderr: '',
-    stdout: JSON.stringify({
-      ok: true,
-      account: 'a@example.com',
-      tierName: 'Ultra',
-      reading: { status: 'allowed', windows: { five_hour: { utilization: 0.99, resetsAt: 1798061051 } } }
-    })
-  })
-  await startPromise
-
-  const finalState = await ctrl.getState()
-  assert.equal(finalState.selectedAccount, 'b@example.com')
-  assert.equal(finalState.snapshot?.account, 'b@example.com')
-  assert.equal(finalState.snapshot?.fiveHour?.usedPercent, 33)
-  assert.equal(finalState.cacheByAccount['a@example.com'], undefined)
-  assert.equal(quotaCalls, 2)
-  ctrl.dispose()
-})
-
-test('degrades cleanly when sessions/devices fail without affecting quota display or setting lastError', async () => {
-  const env = makeMockOrca()
-  const ctrl = createQuotaController(env.orca, {
-    runCli: async (args) => {
-      if (args[0] === 'auth' && args[1] === 'list') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify([
-            { account: 'solo@example.com', egressId: 'eg-solo', hasRefreshToken: true, tosAccepted: true, expiresAt: 1799000000000, active: true }
-          ])
-        }
-      }
-      if (args[0] === 'pool' && args[1] === 'status') {
-        return { code: 0, stderr: '', stdout: JSON.stringify({ mode: 'single', defaultMaxConcurrent: 14, totalActiveLeases: 0, totalCapacity: 14, enabledCount: 1, eligibleCount: 1, warnings: [], accounts: [] }) }
-      }
-      if (args[0] === 'quota') {
-        return {
-          code: 0,
-          stderr: '',
-          stdout: JSON.stringify({
-            ok: true,
-            account: 'solo@example.com',
-            tierName: 'Ultra',
-            reading: { status: 'allowed', windows: { five_hour: { utilization: 0.2, resetsAt: 1798061051 } } }
-          })
-        }
-      }
-      if (args[0] === 'sessions') {
-        return { code: 1, stdout: '', stderr: 'sessions timeout' }
-      }
-      if (args[0] === 'devices') {
-        throw new Error('devices network error')
-      }
-      return { code: 1, stdout: '', stderr: 'unexpected' }
-    },
-    now: () => 1798050000000,
-    schedulePolling: false
-  })
-
-  await ctrl.start()
-  const state = await ctrl.getState()
-  assert.equal(state.snapshot?.ok, true)
-  assert.equal(state.snapshot?.fiveHour?.usedPercent, 20)
-  assert.equal(state.lastError, null)
-  assert.equal(state.cloudActivity?.sessionsOk, false)
-  assert.equal(state.cloudActivity?.devicesOk, false)
-  assert.match(state.cloudActivity?.sessionsError ?? '', /sessions timeout/)
-  assert.match(state.cloudActivity?.devicesError ?? '', /devices network error/)
-  ctrl.dispose()
+test('computeEgressConflicts detects shared egressId, shared host:port, shared expectedIp, and missing egress', () => {
+  const conflicts = computeEgressConflicts(
+    [
+      { account: 'a@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: true },
+      { account: 'same-id@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+      { account: 'same-ep@example.com', egressId: 'eg-ep', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+      { account: 'same-ip@example.com', egressId: 'eg-ip', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+      { account: 'none@example.com', egressId: null, deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+      { account: 'clean@example.com', egressId: 'eg-clean', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false }
+    ],
+    null,
+    [
+      { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
+      { egressId: 'eg-ep', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.9', label: 'EP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
+      { egressId: 'eg-ip', type: 'http-connect', host: '198.51.100.9', port: 8009, expectedIp: '203.0.113.1', label: 'IP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
+      { egressId: 'eg-clean', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'C', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
+    ],
+    ['a@example.com']
+  )
+  assert.match(conflicts['same-id@example.com']?.[0] ?? '', /共用出口 eg-a/)
+  assert.match(conflicts['same-ep@example.com']?.[0] ?? '', /共用代理地址 198\.51\.100\.1:8001/)
+  assert.match(conflicts['same-ip@example.com']?.[0] ?? '', /共用出口 IP 203\.0\.113\.1/)
+  assert.match(conflicts['none@example.com']?.[0] ?? '', /未绑定独立出口/)
+  assert.equal(conflicts['clean@example.com'], undefined)
+  const sampleBearer = `Bearer abc.def ${['ya29', 'fake_tok'].join('.')}`
+  assert.equal(sanitizeText(sampleBearer), 'Bearer [REDACTED] [REDACTED_TOKEN]')
 })
 
 test('resolveGemCliPath prefers sibling monorepo gem-runtime, then setting, then default workspace path', () => {

@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { loadGuardConfigFor, type GuardConfig } from '../guard-config.ts';
+import { guardExitIds, loadGuardConfig, loadGuardConfigFor, type GuardConfig } from '../guard-config.ts';
 import { listGemAccounts, readActiveAccount, readGemAuth, type GemAccountSummary } from './gem-auth.ts';
 
 export const POOL_CONFIG_VERSION = 1;
@@ -35,7 +35,36 @@ export interface AccountPoolConfig {
   version: number;
   mode: PoolMode;
   defaultMaxConcurrent: number;
+  enabledAccounts?: string[] | null;
   accounts: Record<string, PoolAccountConfig>;
+}
+
+export interface SafeEgressSummary {
+  egressId: string;
+  type: 'socks5' | 'http-connect';
+  host: string;
+  port: number;
+  expectedIp: string;
+  label: string;
+  country: string;
+  region: string;
+  locale: string;
+  tz: string;
+  isDefault: boolean;
+}
+
+export interface PoolEgressConflict {
+  accounts: [string, string];
+  reason: 'shared_egress_id' | 'shared_endpoint' | 'shared_expected_ip';
+  detail: string;
+}
+
+export interface PoolSelectionValidation {
+  ok: boolean;
+  accounts: string[];
+  errors: string[];
+  conflicts: PoolEgressConflict[];
+  invalidAccounts: Array<{ account: string; reason: string }>;
 }
 
 export interface PoolLeaseRecord {
@@ -107,6 +136,8 @@ export interface PoolStatusSnapshot {
   mode: PoolMode;
   defaultMaxConcurrent: number;
   activeAccount: string | null;
+  enabledAccounts: string[] | null;
+  configuredEgresses: SafeEgressSummary[];
   totalActiveLeases: number;
   totalCapacity: number;
   enabledCount: number;
@@ -150,6 +181,8 @@ export interface PoolMutationResult {
   ok: boolean;
   error?: string;
   warnings: string[];
+  conflicts?: PoolEgressConflict[];
+  validation?: PoolSelectionValidation;
   account?: PoolAccountStatus;
   status: PoolStatusSnapshot;
 }
@@ -256,11 +289,38 @@ export function parseStrictMaxConcurrent(value: unknown): number {
   return n;
 }
 
+export function normalizeEnabledAccountsList(
+  accounts: Iterable<string> | null | undefined,
+  knownAccounts?: Iterable<string>,
+): string[] {
+  if (!accounts) return [];
+  const canonicalByLower = new Map<string, string>();
+  if (knownAccounts) {
+    for (const k of knownAccounts) {
+      const trimmed = String(k || '').trim();
+      if (trimmed) canonicalByLower.set(trimmed.toLowerCase(), trimmed);
+    }
+  }
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of accounts) {
+    const trimmed = String(raw || '').trim();
+    if (!trimmed) continue;
+    const canonical = canonicalByLower.get(trimmed.toLowerCase()) ?? trimmed;
+    const dedupeKey = canonical.toLowerCase();
+    if (seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
+    out.push(canonical);
+  }
+  return out;
+}
+
 export function readPoolConfig(root: string): AccountPoolConfig {
   const fallback: AccountPoolConfig = {
     version: POOL_CONFIG_VERSION,
     mode: 'single',
     defaultMaxConcurrent: POOL_DEFAULT_MAX_CONCURRENT,
+    enabledAccounts: null,
     accounts: {},
   };
   const p = accountPoolConfigPath(root);
@@ -270,6 +330,9 @@ export function readPoolConfig(root: string): AccountPoolConfig {
     if (!parsed || typeof parsed !== 'object') return fallback;
     const mode: PoolMode = parsed.mode === 'pool' ? 'pool' : 'single';
     const defaultMaxConcurrent = clampMaxConcurrent(parsed.defaultMaxConcurrent, POOL_DEFAULT_MAX_CONCURRENT);
+    const enabledAccounts: string[] | null = Array.isArray(parsed.enabledAccounts)
+      ? normalizeEnabledAccountsList(parsed.enabledAccounts.filter((x): x is string => typeof x === 'string'))
+      : null;
     const accounts: Record<string, PoolAccountConfig> = {};
     if (parsed.accounts && typeof parsed.accounts === 'object' && !Array.isArray(parsed.accounts)) {
       for (const [email, entry] of Object.entries(parsed.accounts)) {
@@ -289,6 +352,7 @@ export function readPoolConfig(root: string): AccountPoolConfig {
       version: POOL_CONFIG_VERSION,
       mode,
       defaultMaxConcurrent,
+      enabledAccounts,
       accounts,
     };
   } catch {
@@ -298,6 +362,12 @@ export function readPoolConfig(root: string): AccountPoolConfig {
 
 export function writePoolConfig(root: string, patch: Partial<AccountPoolConfig>): AccountPoolConfig {
   const prev = readPoolConfig(root);
+  const nextEnabledAccounts: string[] | null =
+    patch.enabledAccounts === undefined
+      ? (prev.enabledAccounts ?? null)
+      : patch.enabledAccounts === null
+        ? null
+        : normalizeEnabledAccountsList(patch.enabledAccounts);
   const next: AccountPoolConfig = {
     version: POOL_CONFIG_VERSION,
     mode: patch.mode === 'pool' ? 'pool' : patch.mode === 'single' ? 'single' : prev.mode,
@@ -305,6 +375,7 @@ export function writePoolConfig(root: string, patch: Partial<AccountPoolConfig>)
       patch.defaultMaxConcurrent !== undefined
         ? clampMaxConcurrent(patch.defaultMaxConcurrent, prev.defaultMaxConcurrent)
         : prev.defaultMaxConcurrent,
+    enabledAccounts: nextEnabledAccounts,
     accounts: patch.accounts !== undefined ? { ...patch.accounts } : { ...prev.accounts },
   };
   atomicWriteJson0600(accountPoolConfigPath(root), next);
@@ -746,19 +817,146 @@ function resolveAccountEgressForPool(root: string, egressIdRaw: string | null | 
   };
 }
 
+/**
+ * Read non-sensitive metadata for all configured exits in `<root>/private/guard.json`.
+ * NEVER returns proxy username, password, probeAuth, rateLimit token/ca, or any credentials.
+ */
+export function listConfiguredEgresses(root: string): SafeEgressSummary[] {
+  let ids: string[];
+  try {
+    ids = guardExitIds(root);
+  } catch {
+    return [];
+  }
+  if (!ids.length) return [];
+
+  let defaultId: string | null = null;
+  try {
+    defaultId = loadGuardConfig(root)?.egress.id ?? null;
+  } catch {
+    defaultId = null;
+  }
+
+  const out: SafeEgressSummary[] = [];
+  for (const id of ids) {
+    let cfg: GuardConfig | null = null;
+    try {
+      cfg = loadGuardConfigFor(root, id);
+    } catch {
+      continue;
+    }
+    if (!cfg) continue;
+    const country = String(cfg.country || 'UN');
+    const label = String(cfg.label || cfg.egress.id);
+    out.push({
+      egressId: String(cfg.egress.id),
+      type: cfg.egress.transport === 'http-connect' ? 'http-connect' : 'socks5',
+      host: String(cfg.egress.host),
+      port: Number(cfg.egress.port),
+      expectedIp: String(cfg.egress.expectedIp),
+      label,
+      country,
+      region: country !== 'UN' ? country : label,
+      locale: String(cfg.egress.locale || 'en-US'),
+      tz: String(cfg.egress.timezone || 'UTC'),
+      isDefault: Boolean(defaultId && cfg.egress.id === defaultId),
+    });
+  }
+  return out;
+}
+
+/**
+ * Strictly validate a proposed multi-account pool selection before saving.
+ * Checks:
+ *  - non-empty selection (>= 1 account)
+ *  - every selected account has valid auth.json
+ *  - every selected account binds an explicit, valid egress in guard.json
+ *  - no two selected accounts share egressId, proxy host:port, or expectedIp
+ */
+export function validatePoolSelection(root: string, rawAccounts: Iterable<string>): PoolSelectionValidation {
+  const authAccounts = listGemAccounts(root);
+  const authByAccount = new Map<string, GemAccountSummary>();
+  for (const a of authAccounts) {
+    authByAccount.set(a.account, a);
+  }
+
+  const accounts = normalizeEnabledAccountsList(rawAccounts, authByAccount.keys());
+  const errors: string[] = [];
+  const conflicts: PoolEgressConflict[] = [];
+  const invalidAccounts: Array<{ account: string; reason: string }> = [];
+
+  if (accounts.length === 0) {
+    errors.push('At least 1 account must be selected for concurrency pool (empty list is not allowed)');
+    return { ok: false, accounts, errors, conflicts, invalidAccounts };
+  }
+
+  const resolved: Array<{ account: string; egress: EgressResolution }> = [];
+  for (const account of accounts) {
+    const auth = authByAccount.get(account) ?? null;
+    if (!auth) {
+      const reason = 'account not authenticated (missing auth.json)';
+      invalidAccounts.push({ account, reason });
+      errors.push(`${account}: ${reason}`);
+      continue;
+    }
+    const egress = resolveAccountEgressForPool(root, auth.egressId);
+    if (egress.individualError) {
+      invalidAccounts.push({ account, reason: egress.individualError });
+      errors.push(`${account}: ${egress.individualError}`);
+      continue;
+    }
+    resolved.push({ account, egress });
+  }
+
+  for (let i = 0; i < resolved.length; i++) {
+    for (let j = i + 1; j < resolved.length; j++) {
+      const a = resolved[i];
+      const b = resolved[j];
+      if (a.egress.egressId && a.egress.egressId === b.egress.egressId) {
+        const detail = `shared egressId "${a.egress.egressId}" between ${a.account} and ${b.account}`;
+        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_egress_id', detail });
+        errors.push(detail);
+      } else if (a.egress.endpoint && a.egress.endpoint === b.egress.endpoint) {
+        const detail = `shared proxy endpoint ${a.egress.endpoint} between ${a.account} and ${b.account}`;
+        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_endpoint', detail });
+        errors.push(detail);
+      } else if (a.egress.expectedIp && a.egress.expectedIp === b.egress.expectedIp) {
+        const detail = `shared expectedIp ${a.egress.expectedIp} between ${a.account} and ${b.account}`;
+        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_expected_ip', detail });
+        errors.push(detail);
+      }
+    }
+  }
+
+  return {
+    ok: errors.length === 0 && conflicts.length === 0 && invalidAccounts.length === 0,
+    accounts,
+    errors,
+    conflicts,
+    invalidAccounts,
+  };
+}
+
 export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {}): PoolStatusSnapshot {
   const nowMs = opts.now ?? Date.now();
   const config = opts.configOverride ?? readPoolConfig(root);
   const activeAccount = readActiveAccount(root);
   const authAccounts = listGemAccounts(root);
+  const configuredEgresses = listConfiguredEgresses(root);
   const authMap = new Map<string, GemAccountSummary>();
   for (const a of authAccounts) {
     authMap.set(a.account, a);
   }
 
+  const normalizedWhitelist: string[] | null = Array.isArray(config.enabledAccounts)
+    ? normalizeEnabledAccountsList(config.enabledAccounts, authMap.keys())
+    : null;
+  const whitelistSet: Set<string> | null = normalizedWhitelist !== null ? new Set(normalizedWhitelist) : null;
+
   const allEmails = new Set<string>([
     ...authMap.keys(),
     ...Object.keys(config.accounts || {}),
+    ...(normalizedWhitelist ?? []),
   ]);
   const sortedEmails = [...allEmails].sort((a, b) => a.localeCompare(b));
 
@@ -778,7 +976,12 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
   const drafts: DraftEntry[] = sortedEmails.map((email) => {
     const auth = authMap.get(email) ?? null;
     const cfg = config.accounts[email];
-    const enabled = cfg !== undefined ? cfg.enabled !== false : true;
+    const enabled =
+      whitelistSet !== null
+        ? whitelistSet.has(email)
+        : cfg !== undefined
+          ? cfg.enabled !== false
+          : true;
     const maxConcurrent = clampMaxConcurrent(cfg?.maxConcurrent, config.defaultMaxConcurrent);
     const egress = auth
       ? resolveAccountEgressForPool(root, auth.egressId)
@@ -903,6 +1106,8 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
     mode: config.mode,
     defaultMaxConcurrent: config.defaultMaxConcurrent,
     activeAccount,
+    enabledAccounts: normalizedWhitelist,
+    configuredEgresses,
     totalActiveLeases: leaseScan.total,
     totalCapacity,
     enabledCount,
@@ -960,15 +1165,65 @@ export function selectPoolAccount(
   return { selected: candidates[0], status, reason: null };
 }
 
-export function enablePoolMode(root: string, opts: ScanLeasesOptions = {}): PoolMutationResult {
+export function savePoolConfig(
+  root: string,
+  patch: Partial<AccountPoolConfig>,
+  opts: ScanLeasesOptions = {},
+): PoolMutationResult {
   const current = readPoolConfig(root);
-  const candidateConfig: AccountPoolConfig = {
-    ...current,
-    mode: 'pool',
-  };
-  const preview = evaluatePoolStatus(root, { ...opts, configOverride: candidateConfig });
+  const nextMode: PoolMode =
+    patch.mode === 'pool' ? 'pool' : patch.mode === 'single' ? 'single' : current.mode;
 
-  if (preview.eligibleCount === 0) {
+  let nextEnabledAccounts: string[] | null =
+    patch.enabledAccounts === undefined ? (current.enabledAccounts ?? null) : patch.enabledAccounts;
+  let validation: PoolSelectionValidation | undefined;
+
+  if (Array.isArray(nextEnabledAccounts)) {
+    validation = validatePoolSelection(root, nextEnabledAccounts);
+    if (!validation.ok) {
+      return {
+        ok: false,
+        error: `Pool selection validation failed: ${validation.errors.join('; ')}`,
+        warnings: validation.errors,
+        conflicts: validation.conflicts,
+        validation,
+        status: evaluatePoolStatus(root, opts),
+      };
+    }
+    nextEnabledAccounts = validation.accounts;
+  }
+
+  const nextAccounts: Record<string, PoolAccountConfig> =
+    patch.accounts !== undefined ? { ...patch.accounts } : { ...current.accounts };
+  if (Array.isArray(nextEnabledAccounts)) {
+    const selectedSet = new Set(nextEnabledAccounts);
+    for (const email of nextEnabledAccounts) {
+      const existing = nextAccounts[email];
+      nextAccounts[email] = {
+        enabled: true,
+        ...(existing?.maxConcurrent !== undefined ? { maxConcurrent: existing.maxConcurrent } : {}),
+      };
+    }
+    for (const [email, cfg] of Object.entries(nextAccounts)) {
+      if (!selectedSet.has(email)) {
+        nextAccounts[email] = { ...cfg, enabled: false };
+      }
+    }
+  }
+
+  const candidateConfig: AccountPoolConfig = {
+    version: POOL_CONFIG_VERSION,
+    mode: nextMode,
+    defaultMaxConcurrent:
+      patch.defaultMaxConcurrent !== undefined
+        ? clampMaxConcurrent(patch.defaultMaxConcurrent, current.defaultMaxConcurrent)
+        : current.defaultMaxConcurrent,
+    enabledAccounts: nextEnabledAccounts,
+    accounts: nextAccounts,
+  };
+
+  const preview = evaluatePoolStatus(root, { ...opts, configOverride: candidateConfig });
+  if (nextMode === 'pool' && preview.eligibleCount === 0) {
     const detail =
       preview.warnings.length > 0
         ? preview.warnings.join('; ')
@@ -977,17 +1232,48 @@ export function enablePoolMode(root: string, opts: ScanLeasesOptions = {}): Pool
       ok: false,
       error: `Cannot enable pool mode: zero eligible accounts satisfy independent egress requirement (${detail})`,
       warnings: preview.warnings,
+      ...(validation ? { validation, conflicts: validation.conflicts } : {}),
       status: evaluatePoolStatus(root, opts),
     };
   }
 
-  writePoolConfig(root, { mode: 'pool' });
+  writePoolConfig(root, candidateConfig);
   const status = evaluatePoolStatus(root, opts);
   return {
     ok: true,
     warnings: status.warnings,
+    ...(validation ? { validation, conflicts: validation.conflicts } : {}),
     status,
   };
+}
+
+export function setPoolEnabledAccounts(
+  root: string,
+  accounts: string[] | null,
+  opts: { mode?: PoolMode } & ScanLeasesOptions = {},
+): PoolMutationResult {
+  return savePoolConfig(
+    root,
+    {
+      enabledAccounts: accounts,
+      ...(opts.mode ? { mode: opts.mode } : {}),
+    },
+    opts,
+  );
+}
+
+export function enablePoolMode(
+  root: string,
+  opts: ScanLeasesOptions & { accounts?: string[] | null } = {},
+): PoolMutationResult {
+  return savePoolConfig(
+    root,
+    {
+      mode: 'pool',
+      ...(opts.accounts !== undefined ? { enabledAccounts: opts.accounts } : {}),
+    },
+    opts,
+  );
 }
 
 export function disablePoolMode(root: string, opts: ScanLeasesOptions = {}): { ok: true; status: PoolStatusSnapshot } {
@@ -1018,7 +1304,16 @@ export function setPoolAccountConfig(
 
   const current = readPoolConfig(root);
   const existing = current.accounts[target];
-  const nextEnabled = opts.enabled !== undefined ? Boolean(opts.enabled) : existing ? existing.enabled : true;
+  const currentlyInWhitelist =
+    Array.isArray(current.enabledAccounts) ? current.enabledAccounts.includes(target) : null;
+  const nextEnabled =
+    opts.enabled !== undefined
+      ? Boolean(opts.enabled)
+      : currentlyInWhitelist !== null
+        ? currentlyInWhitelist
+        : existing
+          ? existing.enabled
+          : true;
 
   let nextMax: number | undefined = existing?.maxConcurrent;
   if (opts.maxConcurrent !== undefined) {
@@ -1037,8 +1332,18 @@ export function setPoolAccountConfig(
     };
   }
 
+  let nextEnabledAccounts: string[] | null = current.enabledAccounts ?? null;
+  if (Array.isArray(nextEnabledAccounts)) {
+    if (nextEnabled) {
+      nextEnabledAccounts = normalizeEnabledAccountsList([...nextEnabledAccounts, target]);
+    } else {
+      nextEnabledAccounts = nextEnabledAccounts.filter((a) => a !== target);
+    }
+  }
+
   const candidateConfig: AccountPoolConfig = {
     ...current,
+    enabledAccounts: nextEnabledAccounts,
     accounts: {
       ...current.accounts,
       [target]: {
@@ -1064,7 +1369,10 @@ export function setPoolAccountConfig(
     };
   }
 
-  writePoolConfig(root, { accounts: candidateConfig.accounts });
+  writePoolConfig(root, {
+    accounts: candidateConfig.accounts,
+    enabledAccounts: candidateConfig.enabledAccounts,
+  });
   const finalStatus = evaluatePoolStatus(root, opts);
   const finalAccount = finalStatus.accounts.find((a) => a.account === target);
   return {

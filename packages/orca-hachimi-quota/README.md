@@ -1,22 +1,24 @@
-# Janus 额度（`local.hachimi-quota`）
+# Janus 额度（`local.hachimi-quota` v0.4.0）
 
-Orca 侧边栏面板与状态栏插件：展示 Gemini Janus（`hachimi-dsh`）当前选中账号的 5 小时 / 7 天额度、多账号并发池模式与纯本地实时并发数（如 `本机并发 3/14`、独立出口健康态、冷却倒计时），以及当前选中账号的云端跨设备在途任务数、总会话数与已注册设备清单；支持在面板内一键切换账号，并且**仅定时轮询当前选中账号**（绝不对未选中账号发起任何网络额度/会话/设备请求）。
+Orca 侧边栏面板与状态栏插件：展示 Gemini Janus（`hachimi-dsh`）当前查看账号的 5 小时 / 7 天额度、纯本地实时并发数（如 `本机并发 3/14`、独立出口健康态、冷却倒计时），以及当前查看账号的云端跨设备在途任务数、总会话数与已注册设备清单；支持面板内发起 S256 PKCE 登录及顶部「单选（单账号）」↔「多选（并发池）」模式切换，并且无论处于何种模式，**始终仅轮询当前查看的 1 个账号**（绝不对其他账号发起任何网络额度/会话/设备请求）。
 
-## 工作方式
+## 核心能力（v0.4.0）
 
-- 数据源：调用本机 `hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`（零 Gemini 对话轮次消耗，不读取/展示任何令牌）。
-  - 账号列表：`gem auth list`（纯本地读取，不带 `--with-quota`）
-  - 并发池与本地并发占用：`gem pool status --json`（纯本地扫描 `state/leases`、`state/account-pool.json`、`state/account-cooldowns.json` 与 `private/guard.json`，**零网络请求**）
-  - 额度查询：`gem quota --account <selectedAccount> --json`（**仅当前选中账号**）
-  - 云端跨设备会话与设备摘要：`gem sessions --account <selectedAccount> --limit 5 --max-pages 10 --json` 与 `gem devices --account <selectedAccount> --json`（**仅当前选中账号**，带独立超时与失败降级，失败时不影响原有额度显示）
-  - 切换账号：`gem auth use <email>`（同步更新 `$HACHIMI_ROOT/state/active-account.json`）
-- 面板展示：
-  - 顶部徽章区分当前模式：**单账号** / **并发池**
-  - 当前选中账号卡片展示：**本机并发**（如 `本机并发 3/14`）、**云端在途任务数**、**近 10m 活跃数**、**云端总会话数**、**已注册设备数与设备名列表**，以及 5h / 7d 额度进度条
-  - 账号列表展示各账号纯本地实时并发占用、独立出口异常告警与冷却倒计时
-- 状态栏：点击立即刷新当前选中账号额度，仅显示精简额度且无悬停说明气泡（`tooltip: ""`）。
-- 权限：保持最小权限（`trusted-worker` + `storage:own` + `settings:own`），无新增 capabilities。
-- 设置项（Orca Settings → Janus 额度）：`pollIntervalMinutes`（默认 5 分钟）、`gemCliPath`、`hachimiRoot`。
+- **顶部模式切换**：
+  - **单选（单账号）**：点击账号调用 `gem auth use <email>` + `gem pool disable`，切换全局活跃账号并刷新该账号额度。
+  - **多选（并发池）**：通过复选框维护 `account-pool.json` 的 `enabledAccounts` 白名单（调用 `gem pool enable --accounts ... --json`），写入前强制校验独立出口（禁止共享 `egressId`、代理 `host:port` 或 `expectedIp`，并标红提示冲突组合）；点击某行「查看」仅切换下方详情区轮询的单个账号，不影响并发池勾选集合。
+  - **硬编码配置提醒**：只读检测 `~/.dsh/profiles/acp/cordis.patch.yml` 的 `dsh-hachimi-acp` 是否硬编码了 `account` / `egressId`，若有则在顶部提示用户注释掉以免覆盖面板切换。
+- **面板内发起 S256 PKCE 登录（`+ 登录账号`）**：
+  - 从 `guard.json` 读取脱敏出口列表（仅含 `egressId` / IP / 地区等非敏感元数据，绝不返回任何代理密码或凭据）；
+  - 支持标准浏览器回调及「无浏览器（手动粘贴回调）」模式，实时展示可复制授权链接（`AUTH_URL`），支持提交回调、主动取消与超时/退出自动清理子进程；登录成功后自动折叠并刷新本地账号列表。
+- **数据源与零额外网络调用不变量**：
+  - 账号列表：`gem auth list`（纯本地读取）
+  - 并发池、本地并发占用与脱敏出口：`gem pool status --json` / `gem egress list --json`（纯本地磁盘扫描，**零网络请求**）
+  - 额度与跨设备云端摘要：`gem quota --account <inspectedAccount> --json`、`gem sessions --account <inspectedAccount> --limit 5 --max-pages 10 --json`、`gem devices --account <inspectedAccount> --json`（**仅当前查看的 1 个账号**，会话/设备失败独立降级，不影响额度展示）
+- **状态栏与最小权限**：
+  - 点击状态栏立即刷新当前查看账号额度，仅显示精简额度且无悬停气泡（`tooltip: ""`）；
+  - 保持零新增权限：`execution: "trusted-worker"`、`capabilities: ["storage:own", "settings:own"]`。
+- **设置项**（Orca Settings → Janus 额度）：`pollIntervalMinutes`（默认 5 分钟）、`gemCliPath`、`hachimiRoot`。
 
 ## 验证命令
 

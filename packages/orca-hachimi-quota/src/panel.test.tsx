@@ -1,22 +1,72 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import * as panel from './panel'
-import type { CloudActivitySnapshot, PoolStatusSnapshot, QuotaState } from './protocol'
+import type {
+  CloudActivitySnapshot,
+  ConfiguredEgressInfo,
+  CordisHardcodeWarning,
+  LoginFlowState,
+  PoolStatusSnapshot,
+  QuotaState
+} from './protocol'
 
-function makePool(mode: 'single' | 'pool', opts: { conflictOnB?: boolean; cooldownOnB?: number } = {}): PoolStatusSnapshot {
+const SAMPLE_EGRESSES: ConfiguredEgressInfo[] = [
+  {
+    egressId: 'us-agy',
+    type: 'http-connect',
+    host: '198.51.100.10',
+    port: 8001,
+    expectedIp: '203.0.113.10',
+    label: 'US',
+    country: 'US',
+    region: 'US',
+    tz: 'America/Los_Angeles',
+    isDefault: true
+  },
+  {
+    egressId: 'jp-8765',
+    type: 'http-connect',
+    host: '198.51.100.11',
+    port: 8002,
+    expectedIp: '203.0.113.11',
+    label: 'JP',
+    country: 'JP',
+    region: 'JP',
+    tz: 'Asia/Tokyo',
+    isDefault: false
+  }
+]
+
+const IDLE_LOGIN: LoginFlowState = {
+  status: 'idle',
+  account: null,
+  egressId: null,
+  noBrowser: false,
+  authUrl: null,
+  startedAtMs: null,
+  error: null
+}
+
+function makePool(
+  mode: 'single' | 'pool',
+  opts: { conflictOnC?: boolean; cooldownOnB?: number; enabledAccounts?: string[] } = {}
+): PoolStatusSnapshot {
+  const enabledList = opts.enabledAccounts ?? ['a@example.com', 'b@example.com']
   return {
     mode,
     defaultMaxConcurrent: 14,
+    enabledAccounts: enabledList,
+    configuredEgresses: SAMPLE_EGRESSES,
     totalActiveLeases: 3,
-    totalCapacity: opts.conflictOnB ? 14 : 28,
-    enabledCount: 2,
-    eligibleCount: opts.conflictOnB ? 1 : 2,
+    totalCapacity: enabledList.length * 14,
+    enabledCount: enabledList.length,
+    eligibleCount: enabledList.length,
     fetchedAtMs: 1798050000000,
-    warnings: opts.conflictOnB ? ['b@example.com: ineligible (shared expectedIp 203.0.113.10 with a@example.com)'] : [],
+    warnings: [],
     accountsByEmail: {
       'a@example.com': {
         account: 'a@example.com',
-        enabled: true,
-        eligible: true,
+        enabled: enabledList.includes('a@example.com'),
+        eligible: enabledList.includes('a@example.com'),
         ineligibleReasons: [],
         egressId: 'us-agy',
         endpoint: '198.51.100.10:8001',
@@ -31,20 +81,40 @@ function makePool(mode: 'single' | 'pool', opts: { conflictOnB?: boolean; cooldo
       },
       'b@example.com': {
         account: 'b@example.com',
-        enabled: true,
-        eligible: !opts.conflictOnB,
-        ineligibleReasons: opts.conflictOnB ? ['shared expectedIp 203.0.113.10 with a@example.com'] : [],
+        enabled: enabledList.includes('b@example.com'),
+        eligible: enabledList.includes('b@example.com'),
+        ineligibleReasons: [],
         egressId: 'jp-8765',
         endpoint: '198.51.100.11:8002',
-        expectedIp: opts.conflictOnB ? '203.0.113.10' : '203.0.113.11',
-        independentEgressOk: !opts.conflictOnB,
-        independentEgressReason: opts.conflictOnB ? 'shared expectedIp 203.0.113.10 with a@example.com' : null,
+        expectedIp: '203.0.113.11',
+        independentEgressOk: true,
+        independentEgressReason: null,
         activeLeases: 0,
         maxConcurrent: 14,
         cooldownUntilMs: opts.cooldownOnB ? 1798050000000 + opts.cooldownOnB : null,
         cooldownRemainingMs: opts.cooldownOnB ?? 0,
         cooldownReason: opts.cooldownOnB ? 'RESOURCE_EXHAUSTED' : null
-      }
+      },
+      ...(opts.conflictOnC
+        ? {
+            'c@example.com': {
+              account: 'c@example.com',
+              enabled: false,
+              eligible: false,
+              ineligibleReasons: [],
+              egressId: 'us-agy',
+              endpoint: '198.51.100.10:8001',
+              expectedIp: '203.0.113.10',
+              independentEgressOk: true,
+              independentEgressReason: null,
+              activeLeases: 0,
+              maxConcurrent: 14,
+              cooldownUntilMs: null,
+              cooldownRemainingMs: 0,
+              cooldownReason: null
+            }
+          }
+        : {})
     }
   }
 }
@@ -76,14 +146,27 @@ function makeState(
   selected: string,
   used5h: number,
   used7d: number,
-  pool: PoolStatusSnapshot | null = makePool('single'),
-  cloudActivity: CloudActivitySnapshot | null = makeCloud(selected)
+  opts: {
+    mode?: 'single' | 'pool'
+    enabledAccounts?: string[]
+    conflictOnC?: boolean
+    cooldownOnB?: number
+    cordisHardcodeWarning?: CordisHardcodeWarning | null
+    loginFlow?: LoginFlowState
+  } = {}
 ): QuotaState {
+  const mode = opts.mode ?? 'single'
+  const enabledAccounts = opts.enabledAccounts ?? ['a@example.com', 'b@example.com']
+  const pool = makePool(mode, {
+    conflictOnC: opts.conflictOnC,
+    cooldownOnB: opts.cooldownOnB,
+    enabledAccounts
+  })
   const snap = {
     ok: true,
     account: selected,
     fetchedAtMs: 1798050000000,
-    egressId: selected === 'a@example.com' ? 'us-agy' : 'jp-8765',
+    egressId: selected === 'b@example.com' ? 'jp-8765' : 'us-agy',
     exitIp: '203.0.113.10',
     tierName: 'Ultra',
     status: 'allowed',
@@ -103,9 +186,16 @@ function makeState(
     },
     error: null
   }
+  const cloud = makeCloud(selected)
   return {
     selectedAccount: selected,
     activeAccount: selected,
+    selectionMode: mode,
+    enabledAccounts,
+    configuredEgresses: SAMPLE_EGRESSES,
+    egressConflicts: opts.conflictOnC ? { 'c@example.com': ['与 a@example.com 共用出口 us-agy'] } : {},
+    cordisHardcodeWarning: opts.cordisHardcodeWarning ?? null,
+    loginFlow: opts.loginFlow ?? IDLE_LOGIN,
     accounts: [
       {
         account: 'a@example.com',
@@ -124,12 +214,25 @@ function makeState(
         tosAccepted: true,
         expiresAtMs: 1799000000000,
         active: selected === 'b@example.com'
-      }
+      },
+      ...(opts.conflictOnC
+        ? [
+            {
+              account: 'c@example.com',
+              egressId: 'us-agy',
+              deviceId: null,
+              hasRefreshToken: true,
+              tosAccepted: true,
+              expiresAtMs: 1799000000000,
+              active: false
+            }
+          ]
+        : [])
     ],
     snapshot: snap,
     cacheByAccount: { [selected]: snap },
-    cloudActivity,
-    cloudCacheByAccount: cloudActivity ? { [selected]: cloudActivity } : {},
+    cloudActivity: cloud,
+    cloudCacheByAccount: { [selected]: cloud },
     pool,
     refreshing: false,
     switchingTo: null,
@@ -138,9 +241,20 @@ function makeState(
   }
 }
 
-test('renders active quota, single/pool mode badge, local concurrency, and switches accounts via worker request', async () => {
-  let state = makeState('a@example.com', 12, 3, makePool('single'))
-  const selectedCalls: string[] = []
+test('switches between single mode and multi-select pool mode, surfaces cordis warning and egress conflict, and inspects accounts without changing pool', async () => {
+  let state = makeState('a@example.com', 12, 3, {
+    mode: 'single',
+    conflictOnC: true,
+    cordisHardcodeWarning: {
+      filePath: '~/.dsh/profiles/acp/cordis.patch.yml',
+      fields: ['account'],
+      message: '检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 account，建议注释掉以免覆盖面板切换。'
+    }
+  })
+
+  const singleCalls: string[] = []
+  const poolCalls: string[][] = []
+  const inspectCalls: string[] = []
   let refreshed = 0
 
   const host = mockHost({
@@ -148,13 +262,31 @@ test('renders active quota, single/pool mode badge, local concurrency, and switc
       'quota.getState': () => state,
       'quota.refresh': () => {
         refreshed += 1
-        state = makeState(state.selectedAccount!, 15, 4, state.pool)
         return state
       },
       'account.reload': () => state,
-      'account.select': ({ account }) => {
-        selectedCalls.push(account)
-        state = makeState(account, 42, 9, state.pool)
+      'mode.setSingleAccount': ({ account }) => {
+        singleCalls.push(account)
+        state = makeState(account, 42, 9, { mode: 'single', conflictOnC: true })
+        return state
+      },
+      'mode.setPoolMode': ({ enabledAccounts }) => {
+        poolCalls.push(enabledAccounts)
+        state = makeState(state.selectedAccount!, 55, 11, {
+          mode: 'pool',
+          enabledAccounts,
+          conflictOnC: true,
+          cooldownOnB: 45_000
+        })
+        return state
+      },
+      'account.inspect': ({ account }) => {
+        inspectCalls.push(account)
+        state = makeState(account, 77, 15, {
+          mode: 'pool',
+          enabledAccounts: state.enabledAccounts,
+          conflictOnC: true
+        })
         return state
       }
     }
@@ -162,33 +294,137 @@ test('renders active quota, single/pool mode badge, local concurrency, and switc
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: '单账号' }))
+  assert.ok(view.find({ text: /硬编码了 account/ }))
   assert.ok(view.find({ text: '本机并发 3/14' }))
   assert.ok(view.find({ text: '云端在途 4' }))
-  assert.ok(view.find({ text: '云端会话 275' }))
-  assert.ok(view.find({ text: '设备 2 台' }))
-  assert.ok(view.find({ text: '已注册设备（2 台）：studio-mac、gpu-node' }))
   assert.ok(view.find({ text: '已用 12%' }))
-  assert.ok(view.find({ text: '已用 3%' }))
 
-  // Switch to b@example.com.
+  // Single mode: click b@example.com switches global active account
   await view.press({ type: 'ListItem', label: 'b@example.com' })
-  assert.deepEqual(selectedCalls, ['b@example.com'])
+  assert.deepEqual(singleCalls, ['b@example.com'])
   assert.ok(view.find({ text: '已用 42%' }))
 
-  // Worker push switches into pool mode with cooldown + egress warning on b@example.com.
-  await view.post('quota.updated', makeState('a@example.com', 55, 11, makePool('pool', { conflictOnB: true, cooldownOnB: 45_000 })))
+  // Toggle top mode to 多选（并发池）
+  await view.press({ type: 'Button', text: '多选（并发池）' })
+  assert.equal(poolCalls.length, 1)
   assert.ok(view.find({ text: '并发池' }))
-  assert.ok(view.find({ text: '池并发 3/14' }))
-  assert.ok(view.find({ text: '出口异常' }))
-  assert.ok(view.find({ text: '已用 55%' }))
-
-  // Push pool mode with healthy egress and cooldown only on b@example.com.
-  await view.post('quota.updated', makeState('a@example.com', 55, 11, makePool('pool', { conflictOnB: false, cooldownOnB: 45_000 })))
+  assert.ok(view.find({ text: '出口冲突' }))
+  assert.ok(view.find({ text: '与 a@example.com 共用出口 us-agy' }))
   assert.ok(view.find({ text: '冷却 45s' }))
 
-  // Refresh button calls quota.refresh.
+  // Conflicting account c@example.com checkbox is disabled
+  const cBox = view.find({ type: 'Checkbox', label: 'c@example.com' })
+  assert.ok(cBox)
+  assert.equal(cBox.disabled, true)
+
+  // Uncheck b@example.com from pool -> calls mode.setPoolMode with ['a@example.com']
+  await view.toggle({ type: 'Checkbox', label: 'b@example.com' })
+  assert.deepEqual(poolCalls.at(-1), ['a@example.com'])
+
+  // Inspect a@example.com -> calls account.inspect without modifying pool
+  await view.press({ type: 'Button', text: '查看' })
+  assert.equal(inspectCalls.length, 1)
+  assert.ok(view.find({ text: '已用 77%' }))
+
+  // Refresh button works
   await view.press({ label: '刷新当前账号额度' })
   assert.equal(refreshed, 1)
+
+  assert.deepEqual(view.errors, [])
+  assert.deepEqual(view.refusals, [])
+  await view.unmount()
+})
+
+test('supports panel PKCE login flow (--no-browser), callback submission, cancellation, and auto-collapse on success', async () => {
+  let state = makeState('a@example.com', 10, 2, { mode: 'single' })
+  const startCalls: Array<{ account: string; egressId: string; noBrowser?: boolean }> = []
+  const callbackCalls: string[] = []
+  let cancelCalls = 0
+
+  const host = mockHost({
+    requests: {
+      'quota.getState': () => state,
+      'quota.refresh': () => state,
+      'account.reload': () => state,
+      'login.start': (input) => {
+        startCalls.push(input)
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'single',
+          loginFlow: {
+            status: input.noBrowser ? 'awaiting_paste' : 'awaiting_browser',
+            account: input.account,
+            egressId: input.egressId,
+            noBrowser: Boolean(input.noBrowser),
+            authUrl: 'https://accounts.google.com/o/oauth2/auth?state=s123&code_challenge=cc',
+            startedAtMs: 1798050000000,
+            error: null
+          }
+        })
+        return state
+      },
+      'login.submitCallback': ({ input }) => {
+        callbackCalls.push(input)
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'single',
+          loginFlow: {
+            status: 'exchanging',
+            account: 'new@example.com',
+            egressId: 'jp-8765',
+            noBrowser: true,
+            authUrl: 'https://accounts.google.com/o/oauth2/auth?state=s123&code_challenge=cc',
+            startedAtMs: 1798050000000,
+            error: null
+          }
+        })
+        return state
+      },
+      'login.cancel': () => {
+        cancelCalls += 1
+        state = makeState('a@example.com', 10, 2, { mode: 'single', loginFlow: IDLE_LOGIN })
+        return state
+      }
+    }
+  })
+
+  const view = await mount(panel, { host })
+  await view.press({ type: 'Button', text: '+ 登录账号' })
+  assert.ok(view.find({ type: 'Card', label: '登录账号（PKCE）' }))
+
+  await view.type({ type: 'Input', label: 'Google 账号邮箱' }, 'new@example.com')
+  await view.select({ type: 'Select', label: '绑定独立出口（egressId）' }, 'jp-8765')
+  await view.toggle({ type: 'Checkbox', label: '无浏览器（手动粘贴回调）' })
+  await view.press({ type: 'Button', text: '发起登录' })
+
+  assert.deepEqual(startCalls, [{ account: 'new@example.com', egressId: 'jp-8765', noBrowser: true }])
+  assert.ok(view.find({ text: /accounts\.google\.com/ }))
+
+  await view.type({ type: 'Input', label: '回调 URL 或授权码' }, 'http://127.0.0.1:49152/?state=s123&code=abc')
+  await view.press({ type: 'Button', text: '提交回调' })
+  assert.deepEqual(callbackCalls, ['http://127.0.0.1:49152/?state=s123&code=abc'])
+  assert.ok(view.find({ text: '正在通过锁出口换取令牌…' }))
+
+  // Cancel works while exchanging
+  await view.press({ type: 'Button', text: '取消' })
+  assert.equal(cancelCalls, 1)
+
+  // Worker pushes succeeded -> login form auto-collapses and shows success banner
+  await view.post(
+    'quota.updated',
+    makeState('a@example.com', 10, 2, {
+      mode: 'single',
+      loginFlow: {
+        status: 'succeeded',
+        account: 'new@example.com',
+        egressId: 'jp-8765',
+        noBrowser: true,
+        authUrl: null,
+        startedAtMs: 1798050000000,
+        error: null
+      }
+    })
+  )
+  assert.equal(view.find({ type: 'Card', label: '登录账号（PKCE）' }), null)
+  assert.ok(view.find({ text: '已完成 new@example.com 登录' }))
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

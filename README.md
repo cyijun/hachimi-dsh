@@ -139,17 +139,24 @@ $GEM_CLI devices [--account <your-email>] [--json]
 ```bash
 GEM_CLI="node /path/to/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts"
 
-# 查看当前池模式、各账号实时并发租约 (leases/max)、独立出口健康态与冷却倒计时
+# 查看当前池模式、各账号实时并发租约 (leases/max)、独立出口健康态、enabledAccounts 白名单与脱敏出口清单
 $GEM_CLI pool status
 $GEM_CLI pool status --json
+
+# 查看 guard.json 中已配置的脱敏出口元数据（绝不输出代理用户名/密码/密钥）
+$GEM_CLI egress list --json
 
 # 配置单账号并发软上限（1–15，默认 14）或启用/禁用该账号参与调度
 $GEM_CLI pool set <account-a@example.com> --max 14 --enabled true
 $GEM_CLI pool set <account-b@example.com> --max 14 --enabled true
 
+# 配置/清空多选并发池白名单 enabledAccounts（写入前严格校验独立出口，冲突拒绝保存）
+$GEM_CLI pool set --accounts <account-a@example.com>,<account-b@example.com> --json
+$GEM_CLI pool set --clear-accounts --json
+
 # 开启 / 关闭并发池（原子 0600 写入 $HACHIMI_ROOT/state/account-pool.json）
-$GEM_CLI pool enable
-$GEM_CLI pool disable
+$GEM_CLI pool enable --accounts <account-a@example.com>,<account-b@example.com> --json
+$GEM_CLI pool disable --json
 ```
 
 ### 调度与租约机制
@@ -188,9 +195,12 @@ $GEM_CLI pool disable
 
 ---
 
-## Orca 额度插件（`packages/orca-hachimi-quota`）
+## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.0）
 
-单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看当前选中账号的 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，并支持面板内一键切换默认活跃账号（仅轮询当前选中账号，默认每 5 分钟刷新，状态栏 `tooltip: ""`）。
+单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看当前查看账号的 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，支持：
+- **面板内发起 S256 PKCE 登录**：从 `guard.json` 选择脱敏独立出口，支持浏览器回调与 `--no-browser` 手动粘贴回调 URL/授权码，支持取消与超时回收；
+- **顶部「单选（单账号）」↔「多选（并发池）」模式切换**：单选模式点击即切换全局活跃账号并关闭并发池；多选模式通过复选框管理 `enabledAccounts` 并发池白名单（自动拦截独立出口/代理端点/出口 IP 冲突），并可单独点击「查看」切换下方详情账号；
+- **严格轮询不变量与最小权限**：无论单选还是多选并发池，定时轮询（默认每 5 分钟）与手动刷新永远**只查询当前查看的 1 个账号**；状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`（零新增权限）。
 
 `packages/orca-hachimi-quota/src/worker.ts` 优先通过 monorepo 相对路径定位同仓 `packages/gem-runtime/gem/gem-cli.ts`，找不到时依次回退到插件设置 `gemCliPath` 与 `~/Documents/workspace/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`，克隆单仓后在 macOS / Windows / Linux 均可开箱运行。
 

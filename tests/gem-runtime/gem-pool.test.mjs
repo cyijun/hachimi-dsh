@@ -23,15 +23,19 @@ import {
   enablePoolMode,
   evaluatePoolStatus,
   isJanusConcurrencyLimitError,
+  listConfiguredEgresses,
   POOL_DEFAULT_MAX_CONCURRENT,
   readAccountCooldowns,
   readPoolConfig,
   recordPoolAccountUsed,
+  savePoolConfig,
   scanAccountLeases,
   scanAllLeases,
   selectPoolAccount,
   setAccountCooldown,
   setPoolAccountConfig,
+  setPoolEnabledAccounts,
+  validatePoolSelection,
   writeActiveAccount,
   writeGemAuth,
   writePoolConfig,
@@ -503,6 +507,246 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       assert.equal(dis.code, 0);
       assert.equal(JSON.parse(dis.out).status.mode, 'single');
       assert.equal(disablePoolMode(root).status.mode, 'single');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces enabledAccounts whitelist (3 accounts, 2 selected => 3rd never scheduled), strict conflict rejection, and single<->pool transitions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gem-pool-whitelist-'));
+    const leases = [];
+    const run = async (args) => {
+      let out = '';
+      let err = '';
+      const code = await runGemCli([...args, '--root', root], {
+        stdout: (s) => { out += s; },
+        stderr: (s) => { err += s; },
+      });
+      return { code, out, err };
+    };
+
+    try {
+      writeGuard(root, {
+        egressId: 'eg-a',
+        transport: 'http-connect',
+        host: '198.51.100.1',
+        port: 8001,
+        expectedIp: '203.0.113.1',
+        locale: 'en-US',
+        timezone: 'America/Los_Angeles',
+        country: 'US',
+        label: 'US-A',
+        exits: {
+          'eg-b': {
+            transport: 'http-connect',
+            host: '198.51.100.2',
+            port: 8002,
+            expectedIp: '203.0.113.2',
+            locale: 'ja-JP',
+            timezone: 'Asia/Tokyo',
+            country: 'JP',
+            label: 'JP-B',
+          },
+          'eg-c': {
+            transport: 'http-connect',
+            host: '198.51.100.3',
+            port: 8003,
+            expectedIp: '203.0.113.3',
+            locale: 'en-GB',
+            timezone: 'Europe/London',
+            country: 'GB',
+            label: 'UK-C',
+          },
+          'eg-same-endpoint': {
+            transport: 'http-connect',
+            host: '198.51.100.1',
+            port: 8001,
+            expectedIp: '203.0.113.99',
+          },
+          'eg-same-ip': {
+            transport: 'http-connect',
+            host: '198.51.100.99',
+            port: 8099,
+            expectedIp: '203.0.113.2',
+          },
+        },
+      });
+
+      writeTestAuth(root, 'a@example.com', 'eg-a');
+      writeTestAuth(root, 'b@example.com', 'eg-b');
+      writeTestAuth(root, 'c@example.com', 'eg-c');
+      writeTestAuth(root, 'dup-id@example.com', 'eg-a');
+      writeTestAuth(root, 'dup-ep@example.com', 'eg-same-endpoint');
+      writeTestAuth(root, 'dup-ip@example.com', 'eg-same-ip');
+      writeActiveAccount(root, 'a@example.com');
+
+      // Empty array rejected
+      const vEmpty = validatePoolSelection(root, []);
+      assert.equal(vEmpty.ok, false);
+      assert.match(vEmpty.errors[0], /at least 1 account/i);
+
+      // Unauthenticated account rejected
+      const vMissing = validatePoolSelection(root, ['ghost@example.com']);
+      assert.equal(vMissing.ok, false);
+      assert.equal(vMissing.invalidAccounts[0]?.account, 'ghost@example.com');
+
+      // Shared egressId rejected with structured conflict
+      const vSameId = validatePoolSelection(root, ['a@example.com', 'dup-id@example.com']);
+      assert.equal(vSameId.ok, false);
+      assert.equal(vSameId.conflicts.length, 1);
+      assert.equal(vSameId.conflicts[0].reason, 'shared_egress_id');
+      assert.deepEqual(vSameId.conflicts[0].accounts, ['a@example.com', 'dup-id@example.com']);
+
+      // Shared proxy host:port rejected with structured conflict
+      const vSameEp = validatePoolSelection(root, ['a@example.com', 'dup-ep@example.com']);
+      assert.equal(vSameEp.ok, false);
+      assert.equal(vSameEp.conflicts[0].reason, 'shared_endpoint');
+
+      // Shared expectedIp rejected with structured conflict
+      const vSameIp = validatePoolSelection(root, ['b@example.com', 'dup-ip@example.com']);
+      assert.equal(vSameIp.ok, false);
+      assert.equal(vSameIp.conflicts[0].reason, 'shared_expected_ip');
+
+      // Enable pool via CLI with whitelist [a, b] (3rd valid account c is NOT selected)
+      const enRes = await run(['pool', 'enable', '--accounts', 'a@example.com,b@example.com', '--json']);
+      assert.equal(enRes.code, 0);
+      const enJson = JSON.parse(enRes.out);
+      assert.equal(enJson.ok, true);
+      assert.equal(enJson.status.mode, 'pool');
+      assert.deepEqual(enJson.status.enabledAccounts, ['a@example.com', 'b@example.com']);
+      assert.equal(enJson.status.eligibleCount, 2);
+      assert.equal(enJson.status.totalCapacity, 28); // only a + b (2 * 14), NOT c
+      assert.equal(enJson.status.accounts.find((x) => x.account === 'c@example.com')?.enabled, false);
+      assert.equal(enJson.status.accounts.find((x) => x.account === 'c@example.com')?.eligible, false);
+
+      // Attempting to overwrite with a conflicting selection via CLI MUST fail non-zero and preserve [a, b]
+      const badSet = await run(['pool', 'set', '--accounts', 'a@example.com,dup-id@example.com', '--json']);
+      assert.equal(badSet.code, 1);
+      const badJson = JSON.parse(badSet.out);
+      assert.equal(badJson.ok, false);
+      assert.equal(badJson.conflicts[0].reason, 'shared_egress_id');
+      assert.deepEqual(readPoolConfig(root).enabledAccounts, ['a@example.com', 'b@example.com']);
+
+      // Empty --accounts flag rejected
+      const badEmpty = await run(['pool', 'set', '--accounts', '', '--json']);
+      assert.equal(badEmpty.code, 1);
+      assert.deepEqual(readPoolConfig(root).enabledAccounts, ['a@example.com', 'b@example.com']);
+
+      // Scheduling with whitelist [a, b] NEVER picks c@example.com even when a & b are cooling down
+      const t0 = 1_700_000_000_000;
+      const p1 = selectPoolAccount(root, { now: t0 });
+      assert.equal(p1.selected?.account, 'a@example.com');
+      recordPoolAccountUsed(root, 'a@example.com', t0);
+      const p2 = selectPoolAccount(root, { now: t0 + 10 });
+      assert.equal(p2.selected?.account, 'b@example.com');
+      setAccountCooldown(root, 'a@example.com', { durationMs: 60_000, now: t0 + 20 });
+      setAccountCooldown(root, 'b@example.com', { durationMs: 60_000, now: t0 + 20 });
+      const p3 = selectPoolAccount(root, { now: t0 + 25 });
+      assert.equal(p3.selected, null, 'unchecked c@example.com must NEVER be scheduled');
+
+      // Switching single <-> pool preserves enabledAccounts
+      assert.equal((await run(['pool', 'disable', '--json'])).code, 0);
+      assert.equal(readPoolConfig(root).mode, 'single');
+      assert.deepEqual(readPoolConfig(root).enabledAccounts, ['a@example.com', 'b@example.com']);
+      assert.equal((await run(['pool', 'enable', '--json'])).code, 0);
+      assert.equal(readPoolConfig(root).mode, 'pool');
+      assert.deepEqual(readPoolConfig(root).enabledAccounts, ['a@example.com', 'b@example.com']);
+
+      // savePoolConfig & setPoolEnabledAccounts with null (--clear-accounts) reverts to backward-compat mode
+      const cleared = await run(['pool', 'set', '--clear-accounts', '--json']);
+      assert.equal(cleared.code, 0);
+      assert.equal(readPoolConfig(root).enabledAccounts, null);
+      assert.equal(setPoolEnabledAccounts(root, ['c@example.com']).ok, true);
+      assert.equal(savePoolConfig(root, { enabledAccounts: ['a@example.com', 'c@example.com'] }).ok, true);
+      assert.deepEqual(readPoolConfig(root).enabledAccounts, ['a@example.com', 'c@example.com']);
+    } finally {
+      for (const l of leases) l.release();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('listConfiguredEgresses and gem egress list strip all proxy usernames, passwords, probeAuth, and rateLimit secrets', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gem-pool-egress-safe-'));
+    try {
+      writeGuard(root, {
+        egressId: 'eg-socks-1',
+        transport: 'socks5',
+        host: '198.51.100.50',
+        port: 1080,
+        expectedIp: '203.0.113.50',
+        username: 'SUPER_SECRET_PROXY_USER',
+        password: 'SUPER_SECRET_PROXY_PASSWORD',
+        probeAuth: { username: 'PROBE_USER_SECRET', password: 'PROBE_PASS_SECRET' },
+        rateLimit: {
+          host: '198.51.100.99',
+          port: 443,
+          servername: 'rl.example.com',
+          token: 'RATE_LIMIT_BEARER_SECRET',
+          ca: 'PRIVATE_CA_PEM_SECRET',
+        },
+        locale: 'en-US',
+        timezone: 'America/Los_Angeles',
+        country: 'US',
+        label: 'US Primary',
+        exits: {
+          'eg-http-2': {
+            transport: 'http-connect',
+            host: '198.51.100.51',
+            port: 8080,
+            expectedIp: '203.0.113.51',
+            username: 'SECOND_SECRET_USER',
+            password: 'SECOND_SECRET_PASS',
+            locale: 'ja-JP',
+            timezone: 'Asia/Tokyo',
+            country: 'JP',
+            label: 'JP Secondary',
+          },
+        },
+      });
+
+      const list = listConfiguredEgresses(root);
+      assert.equal(list.length, 2);
+      assert.equal(list[0].egressId, 'eg-socks-1');
+      assert.equal(list[0].type, 'socks5');
+      assert.equal(list[0].host, '198.51.100.50');
+      assert.equal(list[0].port, 1080);
+      assert.equal(list[0].expectedIp, '203.0.113.50');
+      assert.equal(list[0].country, 'US');
+      assert.equal(list[0].tz, 'America/Los_Angeles');
+      assert.equal(list[0].isDefault, true);
+      assert.equal(list[1].egressId, 'eg-http-2');
+      assert.equal(list[1].type, 'http-connect');
+      assert.equal(list[1].isDefault, false);
+
+      let out = '';
+      let err = '';
+      const code = await runGemCli(['egress', 'list', '--json', '--root', root], {
+        stdout: (s) => { out += s; },
+        stderr: (s) => { err += s; },
+      });
+      assert.equal(code, 0);
+      assert.equal(err, '');
+
+      const poolStatus = evaluatePoolStatus(root);
+      assert.equal(poolStatus.configuredEgresses.length, 2);
+
+      const combined = JSON.stringify(list) + '\n' + out + '\n' + JSON.stringify(poolStatus);
+      for (const secret of [
+        'SUPER_SECRET_PROXY_USER',
+        'SUPER_SECRET_PROXY_PASSWORD',
+        'PROBE_USER_SECRET',
+        'PROBE_PASS_SECRET',
+        'RATE_LIMIT_BEARER_SECRET',
+        'PRIVATE_CA_PEM_SECRET',
+        'SECOND_SECRET_USER',
+        'SECOND_SECRET_PASS',
+        '"username"',
+        '"password"',
+        '"probeAuth"',
+        '"rateLimit"',
+      ]) {
+        assert.equal(combined.includes(secret), false, `Must never leak ${secret}`);
+      }
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

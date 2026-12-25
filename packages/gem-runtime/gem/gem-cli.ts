@@ -29,8 +29,10 @@ import {
   disablePoolMode,
   enablePoolMode,
   evaluatePoolStatus,
+  listConfiguredEgresses,
   parseStrictMaxConcurrent,
   setPoolAccountConfig,
+  setPoolEnabledAccounts,
   type PoolStatusSnapshot,
 } from './gem-pool.ts';
 
@@ -74,6 +76,7 @@ const BOOLEAN_FLAGS = new Set([
   'with-quota',
   'yes',
   'no-active-check',
+  'clear-accounts',
 ]);
 
 export function parseArgs(argv: string[]): ParsedCliArgs {
@@ -143,10 +146,13 @@ Usage:
   gem auth use <email>                                 Set default active account
   gem auth remove <email> [--yes]                      Remove stored account credentials
   gem pool status [--json]                             Show concurrency pool mode, leases & independent egress health
-  gem pool enable [--json]                             Enable multi-account pool mode (requires independent egress)
+  gem pool enable [--accounts <a,b,...>] [--clear-accounts] [--json]
+                                                       Enable multi-account pool mode (requires independent egress)
   gem pool disable [--json]                            Disable pool mode and return to single-account mode
   gem pool set <email> [--max <1-15>] [--enabled true|false] [--json]
-                                                       Configure per-account pool concurrency cap (default 14) & status
+  gem pool set --accounts <a,b,...> | --clear-accounts [--json]
+                                                       Configure per-account concurrency cap or pool enabledAccounts whitelist
+  gem egress list [--json]                             List configured non-sensitive egress exits from guard.json
   gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
   gem sessions [--account <email>] [--limit <n>] [--max-pages <n>] [--no-active-check] [--json]
                                                        List cross-device cloud conversations & active/recent counts
@@ -279,9 +285,19 @@ Usage:
   if (cmd === 'pool') {
     const sub = pos[1] || 'status';
 
+    const parseAccountsFlag = (raw: string | boolean): string[] => {
+      if (typeof raw !== 'string') return [];
+      return raw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    };
+
     const formatPoolText = (st: PoolStatusSnapshot): string => {
+      const whitelistSuffix =
+        st.enabledAccounts !== null ? `, whitelist=${st.enabledAccounts.join(',') || '(empty)'}` : '';
       const lines = [
-        `Pool mode: ${st.mode} (defaultMaxConcurrent=${st.defaultMaxConcurrent}, activeAccount=${st.activeAccount || 'none'})`,
+        `Pool mode: ${st.mode} (defaultMaxConcurrent=${st.defaultMaxConcurrent}, activeAccount=${st.activeAccount || 'none'}${whitelistSuffix})`,
         `Capacity: ${st.totalActiveLeases}/${st.totalCapacity} active leases (eligible: ${st.eligibleCount}/${st.enabledCount} enabled)`,
       ];
       if (!st.accounts.length) {
@@ -319,7 +335,13 @@ Usage:
     }
 
     if (sub === 'enable') {
-      const res = enablePoolMode(root);
+      const accountsOpt =
+        flags['clear-accounts']
+          ? null
+          : flags.accounts !== undefined
+            ? parseAccountsFlag(flags.accounts)
+            : undefined;
+      const res = enablePoolMode(root, accountsOpt !== undefined ? { accounts: accountsOpt } : {});
       if (flags.json) {
         stdout(JSON.stringify(res, null, 2) + '\n');
       } else if (!res.ok) {
@@ -343,9 +365,26 @@ Usage:
     }
 
     if (sub === 'set') {
+      if (flags['clear-accounts'] || flags.accounts !== undefined) {
+        const accountsVal = flags['clear-accounts'] ? null : parseAccountsFlag(flags.accounts);
+        const res = setPoolEnabledAccounts(root, accountsVal);
+        if (flags.json) {
+          stdout(JSON.stringify(res, null, 2) + '\n');
+        } else if (!res.ok) {
+          stderr(`${res.error}\n`);
+        } else {
+          const listDesc =
+            res.status.enabledAccounts !== null
+              ? res.status.enabledAccounts.join(', ')
+              : '(cleared — all independent-egress accounts)';
+          stdout(`Updated pool enabledAccounts: ${listDesc}\n`);
+        }
+        return res.ok ? 0 : 1;
+      }
+
       const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
       if (!target) {
-        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false]\n');
+        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false] | --accounts <a,b,...> | --clear-accounts\n');
         return 2;
       }
       let maxConcurrent: number | undefined;
@@ -390,6 +429,26 @@ Usage:
     }
 
     stderr(`Unknown pool subcommand: ${sub}\n`);
+    return 2;
+  }
+
+  if (cmd === 'egress') {
+    const sub = pos[1] || 'list';
+    if (sub === 'list') {
+      const egresses = listConfiguredEgresses(root);
+      if (flags.json) {
+        stdout(JSON.stringify(egresses, null, 2) + '\n');
+      } else if (!egresses.length) {
+        stdout('(no exits configured in guard.json)\n');
+      } else {
+        for (const e of egresses) {
+          const defTag = e.isDefault ? ' (default)' : '';
+          stdout(`${e.egressId}${defTag}  ${e.type}  ${e.host}:${e.port} -> ${e.expectedIp}  [${e.country}, ${e.tz}]\n`);
+        }
+      }
+      return 0;
+    }
+    stderr(`Unknown egress subcommand: ${sub}\n`);
     return 2;
   }
 

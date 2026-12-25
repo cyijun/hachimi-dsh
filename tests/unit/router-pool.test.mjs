@@ -526,4 +526,111 @@ describe('router.mjs pool scheduling: session affinity, leases, first-turn overf
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('strictly obeys enabledAccounts whitelist in pool mode (3 logged-in accounts, only 2 selected) and displays whitelist in /hachimi-account', async () => {
+    const hachimiRoot = setupPoolRoot();
+    const stateDir = mkdtempSync(join(tmpdir(), 'hachimi-pool-wl-router-'));
+    // Add 3rd valid independent-egress account gamma@example.com
+    const guardPath = join(hachimiRoot, 'private', 'guard.json');
+    writeFileSync(
+      guardPath,
+      JSON.stringify(
+        {
+          egressId: 'eg-alpha',
+          transport: 'http-connect',
+          host: '198.51.100.11',
+          port: 8101,
+          expectedIp: '203.0.113.11',
+          locale: 'en-US',
+          timezone: 'UTC',
+          exits: {
+            'eg-beta': {
+              transport: 'http-connect',
+              host: '198.51.100.12',
+              port: 8102,
+              expectedIp: '203.0.113.12',
+              locale: 'en-US',
+              timezone: 'UTC',
+            },
+            'eg-gamma': {
+              transport: 'http-connect',
+              host: '198.51.100.13',
+              port: 8103,
+              expectedIp: '203.0.113.13',
+              locale: 'en-US',
+              timezone: 'UTC',
+            },
+          },
+        },
+        null,
+        2,
+      ),
+      { mode: 0o600 },
+    );
+    try {
+      chmodSync(guardPath, 0o600);
+    } catch {}
+    writeGemAuth(hachimiRoot, 'gamma@example.com', {
+      account: 'gamma@example.com',
+      egressId: 'eg-gamma',
+      deviceId: 'dev-gamma',
+      access_token: 'SECRET_GAMMA_ACCESS',
+      refresh_token: 'SECRET_GAMMA_REFRESH',
+      expires_at: Date.now() + 3600_000,
+    });
+
+    assert.equal(enablePoolMode(hachimiRoot, { accounts: ['alpha@example.com', 'beta@example.com'] }).ok, true);
+
+    const scheduledAccounts = [];
+    let proc;
+    try {
+      proc = startMockRouter({
+        hachimiRoot,
+        stateDir,
+        runnerFactory: ({ officialAuth, onEvent }) => ({
+          async startTurn() {
+            scheduledAccounts.push(officialAuth.accountEmail);
+            onEvent({ type: 'text_delta', delta: `ran-${officialAuth.accountEmail}` });
+            onEvent({ type: 'result', is_error: false });
+          },
+          close() {},
+        }),
+      });
+
+      // Run 4 fresh sessions -> should alternate ONLY alpha and beta, NEVER gamma
+      for (let i = 1; i <= 4; i++) {
+        proc.send({ jsonrpc: '2.0', id: i * 10, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+        const sid = (await proc.waitFor((m) => m.id === i * 10)).result.sessionId;
+        proc.send({
+          jsonrpc: '2.0',
+          id: i * 10 + 1,
+          method: 'session/prompt',
+          params: { sessionId: sid, prompt: [{ type: 'text', text: `msg-${i}` }] },
+        });
+        assert.equal((await proc.waitFor((m) => m.id === i * 10 + 1)).result.stopReason, 'end_turn');
+      }
+
+      assert.equal(scheduledAccounts.includes('gamma@example.com'), false, 'gamma must never be scheduled');
+      assert.deepEqual(new Set(scheduledAccounts), new Set(['alpha@example.com', 'beta@example.com']));
+
+      // /hachimi-account reflects multi-select pool mode & enabled whitelist
+      proc.send({
+        jsonrpc: '2.0',
+        id: 99,
+        method: 'session/prompt',
+        params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: '/hachimi-account' }] },
+      });
+      await proc.waitFor((m) => m.id === 99);
+      const acctUpdate = proc.received.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('### Hachimi Accounts'),
+      );
+      assert.ok(acctUpdate);
+      assert.match(acctUpdate.params.update.content.text, /Pool mode: `pool` \(多选并发池/);
+      assert.match(acctUpdate.params.update.content.text, /Pool enabled accounts \(2\): `alpha@example\.com`, `beta@example\.com`/);
+    } finally {
+      if (proc) await proc.close().catch(() => {});
+      rmSync(hachimiRoot, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

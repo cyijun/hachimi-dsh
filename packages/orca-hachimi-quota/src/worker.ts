@@ -1,8 +1,9 @@
-// Orca plugin worker for Gemini Janus (hachimi-dsh) quota monitoring, pure-local concurrency display, and account switching.
-// Invariant: background polling and manual refresh ONLY query the single currently selected account.
+// Orca plugin worker for Gemini Janus (hachimi-dsh) quota monitoring, pure-local concurrency pool,
+// single/multi-account switching, and panel-initiated S256 PKCE login.
+// Invariant: background polling and manual refresh ONLY query the single currently inspected account.
 // Local concurrency & pool status (`gem pool status --json`) is purely local disk scanning with ZERO network requests.
-import { execFile } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { execFile, spawn } from 'node:child_process'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -12,7 +13,11 @@ import type {
   AccountQuotaSnapshot,
   CloudActivitySnapshot,
   CloudDeviceInfo,
+  ConfiguredEgressInfo,
+  CordisHardcodeWarning,
   GemAccountInfo,
+  LoginFlowState,
+  LoginFlowStatus,
   PoolMode,
   PoolStatusSnapshot,
   QuotaState,
@@ -24,9 +29,19 @@ const DEFAULT_POLL_MINUTES = 5
 const MIN_POLL_MINUTES = 1
 const MAX_POLL_MINUTES = 60
 const DEFAULT_MAX_CONCURRENT = 14
+const DEFAULT_LOGIN_TIMEOUT_MS = 180_000
+
+const VALID_EMAIL_RE = /^[^\s@\/\\\x00-\x1f\x7f]+@[^\s@\/\\\x00-\x1f\x7f]+\.[^\s@\/\\\x00-\x1f\x7f]+$/
+const VALID_EGRESS_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/
 
 interface PersistedQuotaData {
   selectedAccount: string | null
+  accounts?: GemAccountInfo[]
+  selectionMode?: PoolMode
+  enabledAccounts?: string[]
+  configuredEgresses?: ConfiguredEgressInfo[]
+  cordisHardcodeWarning?: CordisHardcodeWarning | null
+  loginFlow?: LoginFlowState | null
   cacheByAccount: Record<string, AccountQuotaSnapshot>
   cloudCacheByAccount: Record<string, CloudActivitySnapshot>
   pool: PoolStatusSnapshot | null
@@ -77,15 +92,38 @@ interface RawPoolAccountOutput {
   cooldownReason?: unknown
 }
 
+interface RawConfiguredEgressOutput {
+  egressId?: unknown
+  type?: unknown
+  host?: unknown
+  port?: unknown
+  expectedIp?: unknown
+  label?: unknown
+  country?: unknown
+  region?: unknown
+  tz?: unknown
+  isDefault?: unknown
+}
+
 interface RawPoolStatusOutput {
   mode?: unknown
   defaultMaxConcurrent?: unknown
+  enabledAccounts?: unknown
+  configuredEgresses?: unknown
   totalActiveLeases?: unknown
   totalCapacity?: unknown
   enabledCount?: unknown
   eligibleCount?: unknown
   warnings?: unknown
   accounts?: unknown
+}
+
+interface RawPoolMutationOutput {
+  ok?: unknown
+  error?: unknown
+  warnings?: unknown
+  conflicts?: Array<{ accounts?: unknown; reason?: unknown; detail?: unknown }>
+  status?: RawPoolStatusOutput
 }
 
 interface RawSessionsOutput {
@@ -120,10 +158,182 @@ export type CliRunner = (
   options: { timeoutMs: number; hachimiRoot: string | null; gemCliPath: string }
 ) => Promise<CliRunnerResult>
 
+export interface LoginChildHandle {
+  onStdout(cb: (chunk: string) => void): void
+  onStderr(cb: (chunk: string) => void): void
+  onExit(cb: (code: number | null, signal: string | null) => void): void
+  onError(cb: (err: Error) => void): void
+  writeStdin(text: string): void
+  endStdin(): void
+  kill(signal?: NodeJS.Signals): void
+}
+
+export type LoginSpawner = (
+  args: string[],
+  options: { hachimiRoot: string | null; gemCliPath: string }
+) => LoginChildHandle
+
 export interface WorkerDeps {
   runCli?: CliRunner
+  spawnLogin?: LoginSpawner
   now?: () => number
   schedulePolling?: boolean
+  loginTimeoutMs?: number
+  /** Optional override for read-only cordis.patch.yml detection (null disables filesystem read). */
+  cordisPatchPath?: string | null
+}
+
+function createIdleLoginFlow(): LoginFlowState {
+  return {
+    status: 'idle',
+    account: null,
+    egressId: null,
+    noBrowser: false,
+    authUrl: null,
+    startedAtMs: null,
+    error: null
+  }
+}
+
+export function sanitizeText(raw: string): string {
+  return String(raw || '')
+    .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
+    .replace(/\bya29\.[A-Za-z0-9._-]+\b/g, '[REDACTED_TOKEN]')
+    .replace(/\b1\/\/[A-Za-z0-9._-]+\b/g, '[REDACTED_REFRESH]')
+    .replace(
+      /(["']?(?:access_token|refresh_token|client_secret|password|proxy_pass|auth)["']?\s*[:=]\s*["']?)([^"'\s,}]+)/gi,
+      '$1[REDACTED]'
+    )
+    .trim()
+}
+
+export function validateEmailInput(raw: string): string | null {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed || trimmed.length > 254 || !VALID_EMAIL_RE.test(trimmed)) return null
+  return trimmed
+}
+
+export function validateEgressIdInput(raw: string): string | null {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed || !VALID_EGRESS_ID_RE.test(trimmed)) return null
+  return trimmed
+}
+
+export function validateCallbackInput(raw: string): string | null {
+  const trimmed = String(raw || '').trim()
+  if (!trimmed || trimmed.length > 4096 || /[\r\n\0]/.test(trimmed)) return null
+  return trimmed
+}
+
+/**
+ * Purely read-only inspection of `~/.dsh/profiles/acp/cordis.patch.yml` to detect whether
+ * `dsh-hachimi-acp` hardcodes `account` or `egressId` (which would override panel switching).
+ * Never modifies the file and never surfaces any account/credential value.
+ */
+export function detectCordisHardcodeWarning(cordisPath?: string | null): CordisHardcodeWarning | null {
+  if (cordisPath === null) return null
+  const targetPath = cordisPath || join(homedir(), '.dsh', 'profiles', 'acp', 'cordis.patch.yml')
+  if (!existsSync(targetPath)) return null
+
+  let content: string
+  try {
+    content = readFileSync(targetPath, 'utf8')
+  } catch {
+    return null
+  }
+
+  const lines = content.split(/\r?\n/)
+  let inTargetPlugin = false
+  let targetItemIndent = -1
+  let inConfigBlock = false
+  let configIndent = -1
+  const foundFields = new Set<string>()
+
+  const stripInlineComment = (val: string): string => {
+    let out = ''
+    let inSingle = false
+    let inDouble = false
+    for (let i = 0; i < val.length; i++) {
+      const ch = val[i]
+      if (ch === "'" && !inDouble) {
+        inSingle = !inSingle
+      } else if (ch === '"' && !inSingle) {
+        inDouble = !inDouble
+      } else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(val[i - 1]))) {
+        break
+      }
+      out += ch
+    }
+    return out.trim()
+  }
+
+  const isNonEmptyYamlScalar = (rawVal: string): boolean => {
+    const cleaned = stripInlineComment(rawVal)
+    if (!cleaned || cleaned === '~' || cleaned.toLowerCase() === 'null') return false
+    const unquoted =
+      (cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))
+        ? cleaned.slice(1, -1).trim()
+        : cleaned
+    return unquoted.length > 0
+  }
+
+  for (const rawLine of lines) {
+    if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue
+    const indentMatch = rawLine.match(/^(\s*)/)
+    const indent = indentMatch ? indentMatch[1].length : 0
+    const trimmed = rawLine.trim()
+
+    // Check for entry of `- id: dsh-hachimi-acp` or `id: dsh-hachimi-acp`
+    const idMatch = trimmed.match(/^(?:-\s+)?id:\s*(.+)$/)
+    if (idMatch) {
+      const idVal = stripInlineComment(idMatch[1]).replace(/^['"]|['"]$/g, '')
+      if (idVal === 'dsh-hachimi-acp') {
+        inTargetPlugin = true
+        targetItemIndent = indent
+        inConfigBlock = false
+        configIndent = -1
+        continue
+      }
+      if (inTargetPlugin && indent <= targetItemIndent) {
+        inTargetPlugin = false
+        inConfigBlock = false
+      }
+    }
+
+    if (!inTargetPlugin) continue
+
+    // Left the target plugin item if indentation drops back to/above item indent (or starts sibling list item)
+    if (indent < targetItemIndent || (indent === targetItemIndent && trimmed.startsWith('-'))) {
+      inTargetPlugin = false
+      inConfigBlock = false
+      continue
+    }
+
+    if (inConfigBlock && indent <= configIndent) {
+      inConfigBlock = false
+    }
+
+    if (!inConfigBlock && /^config:\s*(?:#.*)?$/.test(trimmed)) {
+      inConfigBlock = true
+      configIndent = indent
+      continue
+    }
+
+    if (inConfigBlock && indent > configIndent) {
+      const fieldMatch = trimmed.match(/^(account|egressId):\s*(.+)$/)
+      if (fieldMatch && isNonEmptyYamlScalar(fieldMatch[2])) {
+        foundFields.add(fieldMatch[1])
+      }
+    }
+  }
+
+  if (foundFields.size === 0) return null
+  const fields = [...foundFields]
+  return {
+    filePath: '~/.dsh/profiles/acp/cordis.patch.yml',
+    fields,
+    message: `检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 ${fields.join(' / ')}，建议注释掉以免覆盖面板切换。`
+  }
 }
 
 function expandHome(rawPath: string, home = homedir()): string {
@@ -278,6 +488,52 @@ export function defaultRunCli(
   })
 }
 
+export function defaultSpawnLogin(
+  args: string[],
+  options: { hachimiRoot: string | null; gemCliPath: string }
+): LoginChildHandle {
+  const nodeBin = resolveNodeBinary()
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  if (options.hachimiRoot) {
+    env.HACHIMI_ROOT = options.hachimiRoot
+  }
+  const child = spawn(nodeBin, [options.gemCliPath, ...args], {
+    env,
+    stdio: ['pipe', 'pipe', 'pipe']
+  })
+  return {
+    onStdout(cb) {
+      child.stdout?.on('data', (buf: Buffer) => cb(buf.toString('utf8')))
+    },
+    onStderr(cb) {
+      child.stderr?.on('data', (buf: Buffer) => cb(buf.toString('utf8')))
+    },
+    onExit(cb) {
+      child.on('close', (code, signal) => cb(code, signal))
+    },
+    onError(cb) {
+      child.on('error', (err) => cb(err))
+    },
+    writeStdin(text) {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.write(text, 'utf8')
+      }
+    },
+    endStdin() {
+      if (child.stdin && !child.stdin.destroyed) {
+        child.stdin.end()
+      }
+    },
+    kill(signal: NodeJS.Signals = 'SIGTERM') {
+      try {
+        if (!child.killed) child.kill(signal)
+      } catch {
+        // Ignore already-exited process.
+      }
+    }
+  }
+}
+
 function clampPollMinutes(value: unknown): number {
   const n = Number(value)
   if (!Number.isFinite(n)) return DEFAULT_POLL_MINUTES
@@ -349,6 +605,36 @@ export function normalizeAccounts(raw: unknown): GemAccountInfo[] {
   return list
 }
 
+export function normalizeConfiguredEgresses(raw: unknown): ConfiguredEgressInfo[] {
+  if (!Array.isArray(raw)) return []
+  const list: ConfiguredEgressInfo[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const e = item as RawConfiguredEgressOutput
+    const egressId = toOptionalString(e.egressId)
+    const host = toOptionalString(e.host)
+    const expectedIp = toOptionalString(e.expectedIp)
+    const port = toFiniteNumber(e.port)
+    if (!egressId || !host || !expectedIp || port === null || port <= 0) continue
+    const country = toOptionalString(e.country) ?? 'UN'
+    const label = toOptionalString(e.label) ?? egressId
+    const region = toOptionalString(e.region) ?? (country !== 'UN' ? country : label)
+    list.push({
+      egressId,
+      type: e.type === 'http-connect' ? 'http-connect' : 'socks5',
+      host,
+      port: Math.trunc(port),
+      expectedIp,
+      label,
+      country,
+      region,
+      tz: toOptionalString(e.tz) ?? 'UTC',
+      isDefault: Boolean(e.isDefault)
+    })
+  }
+  return list
+}
+
 export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnapshot | null {
   if (!raw || typeof raw !== 'object') return null
   const rec = raw as RawPoolStatusOutput
@@ -393,6 +679,11 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
     }
   }
 
+  const enabledAccounts: string[] | null = Array.isArray(rec.enabledAccounts)
+    ? rec.enabledAccounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+    : null
+  const configuredEgresses = normalizeConfiguredEgresses(rec.configuredEgresses)
+
   const totalActiveRaw = toFiniteNumber(rec.totalActiveLeases)
   const totalCapRaw = toFiniteNumber(rec.totalCapacity)
   const enabledRaw = toFiniteNumber(rec.enabledCount)
@@ -404,6 +695,8 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
   return {
     mode,
     defaultMaxConcurrent,
+    enabledAccounts,
+    configuredEgresses,
     totalActiveLeases: totalActiveRaw !== null && totalActiveRaw >= 0 ? Math.trunc(totalActiveRaw) : 0,
     totalCapacity: totalCapRaw !== null && totalCapRaw >= 0 ? Math.trunc(totalCapRaw) : 0,
     enabledCount: enabledRaw !== null && enabledRaw >= 0 ? Math.trunc(enabledRaw) : 0,
@@ -412,6 +705,81 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
     warnings,
     accountsByEmail
   }
+}
+
+/**
+ * Compute per-account independent-egress conflicts against the currently checked pool accounts
+ * so the panel can immediately highlight and block conflicting combinations.
+ */
+export function computeEgressConflicts(
+  accounts: GemAccountInfo[],
+  pool: PoolStatusSnapshot | null,
+  configuredEgresses: ConfiguredEgressInfo[],
+  enabledAccounts: string[]
+): Record<string, string[]> {
+  const egressById = new Map<string, ConfiguredEgressInfo>()
+  for (const e of configuredEgresses) {
+    egressById.set(e.egressId, e)
+  }
+
+  interface ResolvedMeta {
+    egressId: string | null
+    endpoint: string | null
+    expectedIp: string | null
+    missingReason: string | null
+  }
+
+  const metaByAccount = new Map<string, ResolvedMeta>()
+  for (const a of accounts) {
+    const p = pool?.accountsByEmail[a.account] ?? null
+    const egressId = p?.egressId ?? a.egressId ?? null
+    const cfg = egressId ? egressById.get(egressId) ?? null : null
+    const endpoint = p?.endpoint ?? (cfg ? `${cfg.host}:${cfg.port}` : null)
+    const expectedIp = p?.expectedIp ?? cfg?.expectedIp ?? null
+    let missingReason: string | null = null
+    if (!egressId) {
+      missingReason = '未绑定独立出口（缺少 egressId）'
+    } else if (configuredEgresses.length > 0 && !cfg) {
+      missingReason = `出口 ${egressId} 未在 guard.json 中配置`
+    } else if (
+      p &&
+      !p.independentEgressOk &&
+      p.independentEgressReason &&
+      !/shared\s+(egressId|proxy endpoint|expectedIp)/i.test(p.independentEgressReason)
+    ) {
+      missingReason = p.independentEgressReason
+    }
+    metaByAccount.set(a.account, { egressId, endpoint, expectedIp, missingReason })
+  }
+
+  const conflicts: Record<string, string[]> = {}
+  const checkedSet = new Set(enabledAccounts)
+
+  for (const a of accounts) {
+    const mine = metaByAccount.get(a.account)
+    if (!mine) continue
+    const reasons: string[] = []
+    if (mine.missingReason) {
+      reasons.push(mine.missingReason)
+    } else {
+      for (const other of checkedSet) {
+        if (other === a.account) continue
+        const peer = metaByAccount.get(other)
+        if (!peer || peer.missingReason) continue
+        if (mine.egressId && peer.egressId && mine.egressId === peer.egressId) {
+          reasons.push(`与 ${other} 共用出口 ${mine.egressId}`)
+        } else if (mine.endpoint && peer.endpoint && mine.endpoint === peer.endpoint) {
+          reasons.push(`与 ${other} 共用代理地址 ${mine.endpoint}`)
+        } else if (mine.expectedIp && peer.expectedIp && mine.expectedIp === peer.expectedIp) {
+          reasons.push(`与 ${other} 共用出口 IP ${mine.expectedIp}`)
+        }
+      }
+    }
+    if (reasons.length > 0) {
+      conflicts[a.account] = reasons
+    }
+  }
+  return conflicts
 }
 
 export function normalizeQuotaOutput(
@@ -431,7 +799,7 @@ export function normalizeQuotaOutput(
       status: null,
       fiveHour: null,
       sevenDay: null,
-      error: (raw?.error && String(raw.error).trim()) || fallbackError || '无法解析额度响应'
+      error: sanitizeText((raw?.error && String(raw.error).trim()) || fallbackError || '无法解析额度响应')
     }
   }
   const pools = Array.isArray(raw.pools) ? raw.pools : []
@@ -467,7 +835,7 @@ export function normalizeCloudActivity(
   const recentCountRaw = sessionsOk ? toFiniteNumber(rawSessions?.recentActiveCount) : null
   const sessionsError = sessionsOk
     ? null
-    : toOptionalString(rawSessions?.error) || sessionsFallbackErr || '无法获取云端会话摘要'
+    : sanitizeText(toOptionalString(rawSessions?.error) || sessionsFallbackErr || '无法获取云端会话摘要')
 
   const devicesOk = Boolean(rawDevices && rawDevices.ok !== false && Array.isArray(rawDevices.devices))
   const devices: CloudDeviceInfo[] = []
@@ -494,7 +862,7 @@ export function normalizeCloudActivity(
     : null
   const devicesError = devicesOk
     ? null
-    : toOptionalString(rawDevices?.error) || devicesFallbackErr || '无法获取已注册设备'
+    : sanitizeText(toOptionalString(rawDevices?.error) || devicesFallbackErr || '无法获取已注册设备')
 
   return {
     account,
@@ -588,6 +956,10 @@ function readPersistedPool(raw: unknown): PoolStatusSnapshot | null {
       typeof rec.defaultMaxConcurrent === 'number' && rec.defaultMaxConcurrent >= 1
         ? rec.defaultMaxConcurrent
         : DEFAULT_MAX_CONCURRENT,
+    enabledAccounts: Array.isArray(rec.enabledAccounts)
+      ? rec.enabledAccounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : null,
+    configuredEgresses: normalizeConfiguredEgresses(rec.configuredEgresses),
     totalActiveLeases: typeof rec.totalActiveLeases === 'number' ? rec.totalActiveLeases : 0,
     totalCapacity: typeof rec.totalCapacity === 'number' ? rec.totalCapacity : 0,
     enabledCount: typeof rec.enabledCount === 'number' ? rec.enabledCount : 0,
@@ -630,6 +1002,29 @@ function readPersistedCloudActivity(raw: unknown): CloudActivitySnapshot | null 
   }
 }
 
+function readPersistedLoginFlow(raw: unknown): LoginFlowState | null {
+  if (!raw || typeof raw !== 'object') return null
+  const rec = raw as Partial<LoginFlowState>
+  const validStatuses: LoginFlowStatus[] = [
+    'idle',
+    'awaiting_browser',
+    'awaiting_paste',
+    'exchanging',
+    'succeeded',
+    'error'
+  ]
+  if (!rec.status || !validStatuses.includes(rec.status)) return null
+  return {
+    status: rec.status,
+    account: toOptionalString(rec.account),
+    egressId: toOptionalString(rec.egressId),
+    noBrowser: Boolean(rec.noBrowser),
+    authUrl: toOptionalString(rec.authUrl),
+    startedAtMs: toFiniteNumber(rec.startedAtMs),
+    error: toOptionalString(rec.error)
+  }
+}
+
 function readPersisted(raw: unknown): PersistedQuotaData {
   if (!raw || typeof raw !== 'object') {
     return { selectedAccount: null, cacheByAccount: {}, cloudCacheByAccount: {}, pool: null }
@@ -660,16 +1055,50 @@ function readPersisted(raw: unknown): PersistedQuotaData {
     }
   }
   const pool = readPersistedPool(rec.pool)
-  return { selectedAccount, cacheByAccount, cloudCacheByAccount, pool }
+  const accounts = Array.isArray(rec.accounts) ? normalizeAccounts(rec.accounts) : undefined
+  const selectionMode: PoolMode | undefined =
+    rec.selectionMode === 'pool' ? 'pool' : rec.selectionMode === 'single' ? 'single' : undefined
+  const enabledAccounts = Array.isArray(rec.enabledAccounts)
+    ? rec.enabledAccounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+    : undefined
+  const configuredEgresses = Array.isArray(rec.configuredEgresses)
+    ? normalizeConfiguredEgresses(rec.configuredEgresses)
+    : undefined
+  const cordisHardcodeWarning =
+    rec.cordisHardcodeWarning &&
+    typeof rec.cordisHardcodeWarning === 'object' &&
+    typeof (rec.cordisHardcodeWarning as CordisHardcodeWarning).message === 'string'
+      ? (rec.cordisHardcodeWarning as CordisHardcodeWarning)
+      : null
+  const loginFlow = readPersistedLoginFlow(rec.loginFlow)
+
+  return {
+    selectedAccount,
+    ...(accounts ? { accounts } : {}),
+    ...(selectionMode ? { selectionMode } : {}),
+    ...(enabledAccounts ? { enabledAccounts } : {}),
+    ...(configuredEgresses ? { configuredEgresses } : {}),
+    ...(cordisHardcodeWarning ? { cordisHardcodeWarning } : {}),
+    ...(loginFlow ? { loginFlow } : {}),
+    cacheByAccount,
+    cloudCacheByAccount,
+    pool
+  }
 }
 
 function pickSelectedAccount(
   accounts: GemAccountInfo[],
-  previousSelected: string | null
+  previousSelected: string | null,
+  selectionMode: PoolMode
 ): { selected: string | null; active: string | null } {
   const activeEntry = accounts.find((a) => a.active) ?? null
+  const active = activeEntry?.account ?? null
+  // In pool mode, preserve whichever account the user is inspecting in the panel.
+  if (selectionMode === 'pool' && previousSelected && accounts.some((a) => a.account === previousSelected)) {
+    return { selected: previousSelected, active }
+  }
   if (activeEntry) {
-    return { selected: activeEntry.account, active: activeEntry.account }
+    return { selected: activeEntry.account, active }
   }
   if (previousSelected && accounts.some((a) => a.account === previousSelected)) {
     return { selected: previousSelected, active: null }
@@ -688,6 +1117,8 @@ function clonePool(pool: PoolStatusSnapshot | null): PoolStatusSnapshot | null {
   }
   return {
     ...pool,
+    enabledAccounts: pool.enabledAccounts ? [...pool.enabledAccounts] : null,
+    configuredEgresses: pool.configuredEgresses.map((e) => ({ ...e })),
     warnings: [...pool.warnings],
     accountsByEmail
   }
@@ -709,8 +1140,19 @@ function cloneState(state: QuotaState): QuotaState {
       devices: v.devices.map((d) => ({ ...d }))
     }
   }
+  const egressConflicts: Record<string, string[]> = {}
+  for (const [k, v] of Object.entries(state.egressConflicts)) {
+    egressConflicts[k] = [...v]
+  }
   return {
     ...state,
+    enabledAccounts: [...state.enabledAccounts],
+    configuredEgresses: state.configuredEgresses.map((e) => ({ ...e })),
+    egressConflicts,
+    cordisHardcodeWarning: state.cordisHardcodeWarning
+      ? { ...state.cordisHardcodeWarning, fields: [...state.cordisHardcodeWarning.fields] }
+      : null,
+    loginFlow: { ...state.loginFlow },
     accounts: state.accounts.map((a) => ({ ...a })),
     cacheByAccount: { ...state.cacheByAccount },
     snapshot: state.snapshot ? { ...state.snapshot } : null,
@@ -720,10 +1162,21 @@ function cloneState(state: QuotaState): QuotaState {
   }
 }
 
+function extractAuthUrlFromText(chunk: string): string | null {
+  const authPrefixMatch = chunk.match(/AUTH_URL=(https:\/\/[^\s\r\n]+)/)
+  if (authPrefixMatch) return authPrefixMatch[1].trim()
+  const directMatch = chunk.match(/(https:\/\/accounts\.google\.com\/[^\s\r\n]+)/)
+  if (directMatch) return directMatch[1].trim()
+  return null
+}
+
 export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const runCli = deps.runCli ?? defaultRunCli
+  const spawnLogin = deps.spawnLogin ?? defaultSpawnLogin
   const now = deps.now ?? (() => Date.now())
   const schedulePolling = deps.schedulePolling ?? true
+  const loginTimeoutMs = deps.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS
+  const cordisPatchPath = deps.cordisPatchPath
 
   let disposed = false
   let pollTimer: ReturnType<typeof setInterval> | null = null
@@ -734,9 +1187,23 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
   let inflightQuotaPromise: Promise<void> | null = null
   let statusQueue: Promise<void> = Promise.resolve()
 
+  let activeLogin: {
+    child: LoginChildHandle
+    timer: ReturnType<typeof setTimeout> | null
+    cancelled: boolean
+    timedOut: boolean
+    account: string
+  } | null = null
+
   const state: QuotaState = {
     selectedAccount: null,
     activeAccount: null,
+    selectionMode: 'single',
+    enabledAccounts: [],
+    configuredEgresses: [],
+    egressConflicts: {},
+    cordisHardcodeWarning: null,
+    loginFlow: createIdleLoginFlow(),
     accounts: [],
     snapshot: null,
     cacheByAccount: {},
@@ -770,9 +1237,37 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     }
   }
 
+  function syncDerivedPoolState(explicitEgresses?: ConfiguredEgressInfo[] | null): void {
+    const pool = state.pool
+    state.selectionMode = pool?.mode === 'pool' ? 'pool' : 'single'
+    if (explicitEgresses && explicitEgresses.length > 0) {
+      state.configuredEgresses = explicitEgresses
+    } else if (pool && pool.configuredEgresses.length > 0) {
+      state.configuredEgresses = pool.configuredEgresses
+    }
+
+    if (pool) {
+      if (Array.isArray(pool.enabledAccounts)) {
+        state.enabledAccounts = [...pool.enabledAccounts]
+      } else {
+        state.enabledAccounts = Object.values(pool.accountsByEmail)
+          .filter((a) => a.enabled && a.eligible)
+          .map((a) => a.account)
+      }
+    }
+
+    state.egressConflicts = computeEgressConflicts(
+      state.accounts,
+      state.pool,
+      state.configuredEgresses,
+      state.enabledAccounts
+    )
+  }
+
   async function persist(): Promise<void> {
     if (disposed) return
     try {
+      // Never persist live loginFlow across restarts.
       const payload: PersistedQuotaData = {
         selectedAccount: state.selectedAccount,
         cacheByAccount: state.cacheByAccount,
@@ -839,7 +1334,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       return {
         ok: false,
         accounts: [],
-        error: res.stderr.trim() || res.stdout.trim() || `auth list exited with code ${res.code}`
+        error: sanitizeText(res.stderr.trim() || res.stdout.trim() || `auth list exited with code ${res.code}`)
       }
     }
     const parsed = parseJsonSafe<unknown>(res.stdout)
@@ -871,25 +1366,61 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     }
   }
 
+  async function loadEgressesFromCli(cfg: {
+    gemCliPath: string
+    hachimiRoot: string | null
+  }): Promise<ConfiguredEgressInfo[] | null> {
+    try {
+      const res = await runCli(['egress', 'list', '--json'], {
+        timeoutMs: 8_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      if (res.code !== 0) return null
+      const parsed = parseJsonSafe<unknown>(res.stdout)
+      return Array.isArray(parsed) ? normalizeConfiguredEgresses(parsed) : null
+    } catch {
+      return null
+    }
+  }
+
+  async function reloadLocalMetadata(cfg: {
+    gemCliPath: string
+    hachimiRoot: string | null
+  }): Promise<{ accountsLoaded: { ok: boolean; accounts: GemAccountInfo[]; error: string | null } }> {
+    const [accountsLoaded, pool] = await Promise.all([
+      loadAccountsFromCli(cfg),
+      loadPoolStatusFromCli(cfg)
+    ])
+    let explicitEgresses: ConfiguredEgressInfo[] | null = null
+    if (pool) {
+      state.pool = pool
+      if (pool.configuredEgresses.length === 0) {
+        explicitEgresses = await loadEgressesFromCli(cfg)
+      }
+    } else {
+      explicitEgresses = await loadEgressesFromCli(cfg)
+    }
+    state.cordisHardcodeWarning = detectCordisHardcodeWarning(cordisPatchPath)
+    if (accountsLoaded.ok) {
+      state.accounts = accountsLoaded.accounts
+    }
+    syncDerivedPoolState(explicitEgresses)
+    return { accountsLoaded }
+  }
+
   async function reloadAccountsOnly(): Promise<QuotaState> {
     await ensureInitialized()
     const cfg = await readConfig()
     state.pollIntervalMinutes = cfg.pollIntervalMinutes
-    const [loaded, pool] = await Promise.all([
-      loadAccountsFromCli(cfg),
-      loadPoolStatusFromCli(cfg)
-    ])
-    if (pool) {
-      state.pool = pool
-    }
-    if (!loaded.ok) {
-      state.lastError = loaded.error
+    const { accountsLoaded } = await reloadLocalMetadata(cfg)
+    if (!accountsLoaded.ok) {
+      state.lastError = accountsLoaded.error
       emitState()
       return cloneState(state)
     }
     const previousSelected = state.selectedAccount
-    state.accounts = loaded.accounts
-    const { selected, active } = pickSelectedAccount(loaded.accounts, previousSelected)
+    const { selected, active } = pickSelectedAccount(accountsLoaded.accounts, previousSelected, state.selectionMode)
     state.selectedAccount = selected
     state.activeAccount = active
     state.snapshot = selected ? state.cacheByAccount[selected] ?? null : null
@@ -989,7 +1520,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       const prevCloud = state.cloudCacheByAccount[targetAccount] ?? null
       const merged: CloudActivitySnapshot = {
         ...cloud,
-        ...( !cloud.sessionsOk && prevCloud?.sessionsOk
+        ...(!cloud.sessionsOk && prevCloud?.sessionsOk
           ? {
               sessionsOk: true,
               totalCount: prevCloud.totalCount,
@@ -1002,7 +1533,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
               sessionsError: cloud.sessionsError
             }
           : {}),
-        ...( !cloud.devicesOk && prevCloud?.devicesOk
+        ...(!cloud.devicesOk && prevCloud?.devicesOk
           ? {
               devicesOk: true,
               deviceCount: prevCloud.deviceCount,
@@ -1026,16 +1557,13 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     }
 
     if (options.reloadAccounts !== false) {
-      const [loaded, pool] = await Promise.all([
-        loadAccountsFromCli(cfg),
-        loadPoolStatusFromCli(cfg)
-      ])
-      if (pool) {
-        state.pool = pool
-      }
-      if (loaded.ok) {
-        state.accounts = loaded.accounts
-        const { selected, active } = pickSelectedAccount(loaded.accounts, state.selectedAccount)
+      const { accountsLoaded } = await reloadLocalMetadata(cfg)
+      if (accountsLoaded.ok) {
+        const { selected, active } = pickSelectedAccount(
+          accountsLoaded.accounts,
+          state.selectedAccount,
+          state.selectionMode
+        )
         const changed = selected !== state.selectedAccount
         state.selectedAccount = selected
         state.activeAccount = active
@@ -1044,13 +1572,15 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
           state.cloudActivity = selected ? state.cloudCacheByAccount[selected] ?? null : null
         }
       } else {
-        state.lastError = loaded.error
+        state.lastError = accountsLoaded.error
       }
     } else {
       const pool = await loadPoolStatusFromCli(cfg)
       if (pool) {
         state.pool = pool
+        syncDerivedPoolState()
       }
+      state.cordisHardcodeWarning = detectCordisHardcodeWarning(cordisPatchPath)
     }
 
     const targetAccount = state.selectedAccount
@@ -1086,11 +1616,15 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     return cloneState(state)
   }
 
-  async function selectAccount(accountInput: string): Promise<QuotaState> {
+  /**
+   * Switch to single-account mode (`gem auth use <email>` + `gem pool disable`),
+   * inspect that account, and poll ONLY that single account.
+   */
+  async function setSingleAccount(accountInput: string): Promise<QuotaState> {
     await ensureInitialized()
-    const target = String(accountInput || '').trim()
+    const target = validateEmailInput(accountInput)
     if (!target) {
-      state.lastError = '账号不能为空'
+      state.lastError = '账号邮箱格式无效'
       emitState()
       return cloneState(state)
     }
@@ -1115,9 +1649,24 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     })
     if (useRes.code !== 0) {
       state.switchingTo = null
-      state.lastError = useRes.stderr.trim() || useRes.stdout.trim() || `切换账号失败（${useRes.code}）`
+      state.lastError = sanitizeText(useRes.stderr.trim() || useRes.stdout.trim() || `切换账号失败（${useRes.code}）`)
       emitState()
       return cloneState(state)
+    }
+
+    const disableRes = await runCli(['pool', 'disable', '--json'], {
+      timeoutMs: 8_000,
+      gemCliPath: cfg.gemCliPath,
+      hachimiRoot: cfg.hachimiRoot
+    })
+    if (disableRes.code === 0) {
+      const parsed = parseJsonSafe<RawPoolMutationOutput>(disableRes.stdout)
+      const normalized = parsed?.status ? normalizePoolStatus(parsed.status, now()) : null
+      if (normalized) {
+        state.pool = normalized
+      }
+    } else if (state.pool) {
+      state.pool = { ...state.pool, mode: 'single' }
     }
 
     // Invalidate any previous account's in-flight poll so it cannot overwrite the newly selected account.
@@ -1131,7 +1680,115 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     }))
     state.activeAccount = target
     state.selectedAccount = target
+    state.selectionMode = 'single'
     state.switchingTo = null
+    state.snapshot = state.cacheByAccount[target] ?? null
+    state.cloudActivity = state.cloudCacheByAccount[target] ?? null
+    state.lastError = null
+    syncDerivedPoolState()
+    await persist()
+    emitState()
+
+    return refreshSelected({ reloadAccounts: false })
+  }
+
+  /**
+   * Enable or update multi-account concurrent pool mode (`gem pool enable --accounts ...`).
+   * Strictly enforces independent egress validation and NEVER makes any network request.
+   */
+  async function setPoolMode(rawEnabledAccounts: string[]): Promise<QuotaState> {
+    await ensureInitialized()
+    const cleaned: string[] = []
+    const seen = new Set<string>()
+    for (const raw of Array.isArray(rawEnabledAccounts) ? rawEnabledAccounts : []) {
+      const valid = validateEmailInput(raw)
+      if (!valid) {
+        state.lastError = `并发池账号格式无效：${String(raw || '')}`
+        emitState()
+        return cloneState(state)
+      }
+      const key = valid.toLowerCase()
+      if (!seen.has(key)) {
+        seen.add(key)
+        cleaned.push(valid)
+      }
+    }
+    if (cleaned.length === 0) {
+      state.lastError = '并发池至少需要勾选 1 个账号'
+      emitState()
+      return cloneState(state)
+    }
+
+    const cfg = await readConfig()
+    const res = await runCli(['pool', 'enable', '--accounts', cleaned.join(','), '--json'], {
+      timeoutMs: 10_000,
+      gemCliPath: cfg.gemCliPath,
+      hachimiRoot: cfg.hachimiRoot
+    })
+    const parsed = parseJsonSafe<RawPoolMutationOutput>(res.stdout)
+
+    if (res.code !== 0 || parsed?.ok === false) {
+      const conflictDetails = Array.isArray(parsed?.conflicts)
+        ? parsed!.conflicts
+            .map((c) => (typeof c?.detail === 'string' ? c.detail : ''))
+            .filter(Boolean)
+        : []
+      const rawErr =
+        (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+        conflictDetails.join('；') ||
+        res.stderr.trim() ||
+        `启用并发池失败（${res.code}）`
+      state.lastError = sanitizeText(rawErr)
+      emitState()
+      return cloneState(state)
+    }
+
+    const updatedPool =
+      (parsed?.status ? normalizePoolStatus(parsed.status, now()) : null) ??
+      (await loadPoolStatusFromCli(cfg))
+    if (updatedPool) {
+      state.pool = updatedPool
+    }
+    state.selectionMode = 'pool'
+    state.enabledAccounts = updatedPool?.enabledAccounts ? [...updatedPool.enabledAccounts] : cleaned
+    if (!state.selectedAccount && state.enabledAccounts.length > 0) {
+      state.selectedAccount = state.enabledAccounts[0]
+      state.snapshot = state.cacheByAccount[state.selectedAccount] ?? null
+      state.cloudActivity = state.cloudCacheByAccount[state.selectedAccount] ?? null
+    }
+    state.lastError = null
+    syncDerivedPoolState()
+    await persist()
+    emitState()
+    return cloneState(state)
+  }
+
+  /**
+   * Inspect a single account in the details view and poll ONLY that account,
+   * without changing pool selection or active-account.json.
+   */
+  async function inspectAccount(accountInput: string): Promise<QuotaState> {
+    await ensureInitialized()
+    const target = validateEmailInput(accountInput)
+    if (!target) {
+      state.lastError = '账号邮箱格式无效'
+      emitState()
+      return cloneState(state)
+    }
+    if (!state.accounts.some((a) => a.account === target)) {
+      await reloadAccountsOnly()
+      if (!state.accounts.some((a) => a.account === target)) {
+        state.lastError = `未找到账号：${target}`
+        emitState()
+        return cloneState(state)
+      }
+    }
+
+    requestSeq += 1
+    inflightQuotaAccount = null
+    inflightQuotaPromise = null
+
+    state.selectedAccount = target
     state.snapshot = state.cacheByAccount[target] ?? null
     state.cloudActivity = state.cloudCacheByAccount[target] ?? null
     state.lastError = null
@@ -1139,6 +1796,248 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     emitState()
 
     return refreshSelected({ reloadAccounts: false })
+  }
+
+  function cleanupActiveLogin(): void {
+    if (!activeLogin) return
+    const current = activeLogin
+    activeLogin = null
+    if (current.timer) {
+      clearTimeout(current.timer)
+      current.timer = null
+    }
+    try {
+      current.child.kill('SIGTERM')
+    } catch {
+      // Ignore already-dead child.
+    }
+  }
+
+  async function startLogin(input: {
+    account: string
+    egressId: string
+    noBrowser?: boolean
+  }): Promise<QuotaState> {
+    await ensureInitialized()
+    const account = validateEmailInput(input?.account)
+    if (!account) {
+      state.loginFlow = {
+        ...createIdleLoginFlow(),
+        status: 'error',
+        error: '请输入有效的 Google 账号邮箱'
+      }
+      emitState()
+      return cloneState(state)
+    }
+    const egressId = validateEgressIdInput(input?.egressId)
+    if (!egressId) {
+      state.loginFlow = {
+        ...createIdleLoginFlow(),
+        status: 'error',
+        account,
+        error: '请选择有效的独立出口（egressId）'
+      }
+      emitState()
+      return cloneState(state)
+    }
+    if (
+      state.configuredEgresses.length > 0 &&
+      !state.configuredEgresses.some((e) => e.egressId === egressId)
+    ) {
+      state.loginFlow = {
+        ...createIdleLoginFlow(),
+        status: 'error',
+        account,
+        egressId,
+        error: `出口 ${egressId} 未在 guard.json 中配置`
+      }
+      emitState()
+      return cloneState(state)
+    }
+    if (activeLogin) {
+      state.loginFlow = {
+        ...state.loginFlow,
+        error: '已有进行中的登录流程，请先完成或取消'
+      }
+      emitState()
+      return cloneState(state)
+    }
+
+    const noBrowser = Boolean(input?.noBrowser)
+    const cfg = await readConfig()
+    const args = ['auth', 'login', '--account', account, '--egress', egressId]
+    if (noBrowser) args.push('--no-browser')
+
+    state.loginFlow = {
+      status: noBrowser ? 'awaiting_paste' : 'awaiting_browser',
+      account,
+      egressId,
+      noBrowser,
+      authUrl: null,
+      startedAtMs: now(),
+      error: null
+    }
+    emitState()
+
+    let child: LoginChildHandle
+    try {
+      child = spawnLogin(args, { hachimiRoot: cfg.hachimiRoot, gemCliPath: cfg.gemCliPath })
+    } catch (err) {
+      state.loginFlow = {
+        ...state.loginFlow,
+        status: 'error',
+        error: sanitizeText(err instanceof Error ? err.message : String(err))
+      }
+      emitState()
+      return cloneState(state)
+    }
+
+    let stderrBuf = ''
+    let stdoutBuf = ''
+
+    const handle = {
+      child,
+      timer: null as ReturnType<typeof setTimeout> | null,
+      cancelled: false,
+      timedOut: false,
+      account
+    }
+    activeLogin = handle
+
+    handle.timer = setTimeout(() => {
+      if (activeLogin !== handle) return
+      handle.timedOut = true
+      cleanupActiveLogin()
+      state.loginFlow = {
+        ...state.loginFlow,
+        status: 'error',
+        error: '登录超时，请重试'
+      }
+      emitState()
+    }, loginTimeoutMs)
+    if (typeof (handle.timer as { unref?: () => void }).unref === 'function') {
+      ;(handle.timer as { unref: () => void }).unref()
+    }
+
+    const inspectChunkForUrl = (chunk: string): void => {
+      if (activeLogin !== handle || state.loginFlow.authUrl) return
+      const url = extractAuthUrlFromText(chunk)
+      if (url) {
+        state.loginFlow = {
+          ...state.loginFlow,
+          authUrl: url
+        }
+        emitState()
+      }
+    }
+
+    child.onStdout((chunk) => {
+      stdoutBuf = (stdoutBuf + chunk).slice(-4096)
+      inspectChunkForUrl(stdoutBuf)
+    })
+
+    child.onStderr((chunk) => {
+      stderrBuf = (stderrBuf + chunk).slice(-4096)
+      inspectChunkForUrl(stderrBuf)
+    })
+
+    child.onError((err) => {
+      if (activeLogin !== handle) return
+      cleanupActiveLogin()
+      if (handle.cancelled || handle.timedOut) return
+      state.loginFlow = {
+        ...state.loginFlow,
+        status: 'error',
+        error: sanitizeText(err.message || String(err))
+      }
+      emitState()
+    })
+
+    child.onExit((code) => {
+      if (activeLogin === handle) {
+        if (handle.timer) clearTimeout(handle.timer)
+        activeLogin = null
+      }
+      if (disposed || handle.cancelled || handle.timedOut) return
+      if (code === 0) {
+        state.loginFlow = {
+          ...state.loginFlow,
+          status: 'succeeded',
+          error: null
+        }
+        emitState()
+        // Purely local reload of accounts & pool status (ZERO extra network requests).
+        void reloadAccountsOnly()
+      } else {
+        const rawErr = stderrBuf.trim() || stdoutBuf.trim() || `登录进程异常退出（code=${code ?? 'null'}）`
+        const lines = rawErr
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter((l) => l && !l.startsWith('AUTH_URL=') && !l.startsWith('https://accounts.google.com/'))
+        const errLine = lines.at(-1) || `登录失败（code=${code ?? 'null'}）`
+        state.loginFlow = {
+          ...state.loginFlow,
+          status: 'error',
+          error: sanitizeText(errLine).slice(0, 260)
+        }
+        emitState()
+      }
+    })
+
+    return cloneState(state)
+  }
+
+  async function submitLoginCallback(rawInput: string): Promise<QuotaState> {
+    await ensureInitialized()
+    if (!activeLogin || !state.loginFlow.noBrowser || state.loginFlow.status !== 'awaiting_paste') {
+      state.loginFlow = {
+        ...state.loginFlow,
+        error: '当前没有等待粘贴回调的登录流程'
+      }
+      emitState()
+      return cloneState(state)
+    }
+    const cleaned = validateCallbackInput(rawInput)
+    if (!cleaned) {
+      state.loginFlow = {
+        ...state.loginFlow,
+        error: '回调 URL 或授权码不能为空，且不能包含换行符'
+      }
+      emitState()
+      return cloneState(state)
+    }
+
+    state.loginFlow = {
+      ...state.loginFlow,
+      status: 'exchanging',
+      error: null
+    }
+    emitState()
+
+    try {
+      activeLogin.child.writeStdin(`${cleaned}\n`)
+      activeLogin.child.endStdin()
+    } catch (err) {
+      state.loginFlow = {
+        ...state.loginFlow,
+        status: 'error',
+        error: sanitizeText(err instanceof Error ? err.message : String(err))
+      }
+      cleanupActiveLogin()
+      emitState()
+    }
+    return cloneState(state)
+  }
+
+  async function cancelLogin(): Promise<QuotaState> {
+    await ensureInitialized()
+    if (activeLogin) {
+      activeLogin.cancelled = true
+      cleanupActiveLogin()
+    }
+    state.loginFlow = createIdleLoginFlow()
+    emitState()
+    return cloneState(state)
   }
 
   function ensureInitialized(): Promise<void> {
@@ -1151,12 +2050,19 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
         state.cacheByAccount = stored.cacheByAccount
         state.cloudCacheByAccount = stored.cloudCacheByAccount
         state.pool = stored.pool
+        if (stored.accounts) state.accounts = stored.accounts
+        if (stored.configuredEgresses) state.configuredEgresses = stored.configuredEgresses
+        if (stored.enabledAccounts) state.enabledAccounts = stored.enabledAccounts
+        if (stored.selectionMode) state.selectionMode = stored.selectionMode
+        if (stored.cordisHardcodeWarning) state.cordisHardcodeWarning = stored.cordisHardcodeWarning
+        if (stored.loginFlow) state.loginFlow = stored.loginFlow
         state.snapshot = stored.selectedAccount
           ? stored.cacheByAccount[stored.selectedAccount] ?? null
           : null
         state.cloudActivity = stored.selectedAccount
           ? stored.cloudCacheByAccount[stored.selectedAccount] ?? null
           : null
+        syncDerivedPoolState(stored.configuredEgresses)
       } catch {
         // Ignore storage read failure on first run.
       }
@@ -1185,6 +2091,10 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       clearInterval(pollTimer)
       pollTimer = null
     }
+    if (activeLogin) {
+      activeLogin.cancelled = true
+      cleanupActiveLogin()
+    }
   }
 
   return {
@@ -1192,7 +2102,13 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     getState,
     refreshSelected,
     reloadAccountsOnly,
-    selectAccount,
+    selectAccount: setSingleAccount,
+    setSingleAccount,
+    setPoolMode,
+    inspectAccount,
+    startLogin,
+    submitLoginCallback,
+    cancelLogin,
     onSettingsChanged: async () => {
       const cfg = await readConfig()
       const changedInterval = cfg.pollIntervalMinutes !== state.pollIntervalMinutes
@@ -1214,7 +2130,13 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('quota.getState', () => controller.getState())
   orca.panels.handle('quota.refresh', () => controller.refreshSelected({ reloadAccounts: true }))
   orca.panels.handle('account.reload', () => controller.reloadAccountsOnly())
-  orca.panels.handle('account.select', ({ account }) => controller.selectAccount(account))
+  orca.panels.handle('account.select', ({ account }) => controller.setSingleAccount(account))
+  orca.panels.handle('mode.setSingleAccount', ({ account }) => controller.setSingleAccount(account))
+  orca.panels.handle('mode.setPoolMode', ({ enabledAccounts }) => controller.setPoolMode(enabledAccounts))
+  orca.panels.handle('account.inspect', ({ account }) => controller.inspectAccount(account))
+  orca.panels.handle('login.start', (input) => controller.startLogin(input))
+  orca.panels.handle('login.submitCallback', ({ input }) => controller.submitLoginCallback(input))
+  orca.panels.handle('login.cancel', () => controller.cancelLogin())
 
   orca.commands.register('refresh-usage', async () => {
     await controller.refreshSelected({ reloadAccounts: true })

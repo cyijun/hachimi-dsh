@@ -1,5 +1,6 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 export type PoolMode = 'single' | 'pool'
+export type SelectionMode = PoolMode
 
 export interface GemAccountInfo {
   account: string
@@ -9,6 +10,19 @@ export interface GemAccountInfo {
   tosAccepted: boolean
   expiresAtMs: number | null
   active: boolean
+}
+
+export interface ConfiguredEgressInfo {
+  egressId: string
+  type: 'socks5' | 'http-connect'
+  host: string
+  port: number
+  expectedIp: string
+  label: string
+  country: string
+  region: string
+  tz: string
+  isDefault: boolean
 }
 
 export interface AccountPoolInfo {
@@ -31,6 +45,8 @@ export interface AccountPoolInfo {
 export interface PoolStatusSnapshot {
   mode: PoolMode
   defaultMaxConcurrent: number
+  enabledAccounts: string[] | null
+  configuredEgresses: ConfiguredEgressInfo[]
   totalActiveLeases: number
   totalCapacity: number
   enabledCount: number
@@ -86,14 +102,45 @@ export interface CloudActivitySnapshot {
   devicesError: string | null
 }
 
+export interface CordisHardcodeWarning {
+  filePath: string
+  fields: string[]
+  message: string
+}
+
+export type LoginFlowStatus =
+  | 'idle'
+  | 'awaiting_browser'
+  | 'awaiting_paste'
+  | 'exchanging'
+  | 'succeeded'
+  | 'error'
+
+export interface LoginFlowState {
+  status: LoginFlowStatus
+  account: string | null
+  egressId: string | null
+  noBrowser: boolean
+  authUrl: string | null
+  startedAtMs: number | null
+  error: string | null
+}
+
 export interface QuotaState {
   selectedAccount: string | null
   activeAccount: string | null
+  selectionMode: SelectionMode
+  enabledAccounts: string[]
+  configuredEgresses: ConfiguredEgressInfo[]
+  /** Conflict or missing-egress reasons keyed by account email against currently checked pool accounts. */
+  egressConflicts: Record<string, string[]>
+  cordisHardcodeWarning: CordisHardcodeWarning | null
+  loginFlow: LoginFlowState
   accounts: GemAccountInfo[]
   snapshot: AccountQuotaSnapshot | null
   /** Last known snapshots by account email, purely for display; never polled in background. */
   cacheByAccount: Record<string, AccountQuotaSnapshot>
-  /** Cloud cross-device sessions & devices summary for the currently selected account only. */
+  /** Cloud cross-device sessions & devices summary for the currently inspected account only. */
   cloudActivity: CloudActivitySnapshot | null
   /** Cached cloud activity by account email, purely for display; never polled in background. */
   cloudCacheByAccount: Record<string, CloudActivitySnapshot>
@@ -107,17 +154,32 @@ export interface QuotaState {
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Returns the current account list, active/selected account, local pool status, and latest snapshot. */
+    /** Returns the current account list, mode, pool status, login flow, and latest snapshot. */
     'quota.getState': { output: QuotaState }
-    /** Polls quota ONLY for the currently selected account, and refreshes pure-local concurrency state. */
+    /** Polls quota & cloud activity ONLY for the currently inspected single account, plus local pool scan. */
     'quota.refresh': { output: QuotaState }
-    /** Re-reads configured accounts & local concurrency state from disk with ZERO network requests. */
+    /** Re-reads configured accounts, egresses, & local concurrency state from disk with ZERO network requests. */
     'account.reload': { output: QuotaState }
-    /** Sets the default active account (`gem auth use <email>`) and polls ONLY that account. */
+    /** Legacy alias of mode.setSingleAccount. */
     'account.select': { input: { account: string }; output: QuotaState }
+    /** Switches to single-account mode (`gem auth use` + `gem pool disable`) and polls ONLY that account. */
+    'mode.setSingleAccount': { input: { account: string }; output: QuotaState }
+    /** Switches to or updates multi-account pool mode (`gem pool enable --accounts ...`); ZERO network calls. */
+    'mode.setPoolMode': { input: { enabledAccounts: string[] }; output: QuotaState }
+    /** Changes ONLY the single inspected/polled account in the panel without modifying pool selection. */
+    'account.inspect': { input: { account: string }; output: QuotaState }
+    /** Starts a background S256 PKCE login subprocess (`gem auth login`). */
+    'login.start': {
+      input: { account: string; egressId: string; noBrowser?: boolean }
+      output: QuotaState
+    }
+    /** Submits a pasted redirect URL or authorization code to the active `--no-browser` login process. */
+    'login.submitCallback': { input: { input: string }; output: QuotaState }
+    /** Cancels any active PKCE login subprocess and resets loginFlow to idle. */
+    'login.cancel': { output: QuotaState }
   }
   interface PluginPanelEvents {
-    /** Posted to every open panel whenever accounts, selection, local concurrency, loading state, or quota change. */
+    /** Posted to every open panel whenever accounts, mode, login flow, local concurrency, or quota change. */
     'quota.updated': QuotaState
   }
 }
