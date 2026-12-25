@@ -153,7 +153,7 @@ function computeInitialPoolSelection(state: QuotaState): string[] {
   const saved = state.enabledAccounts.filter((a) => known.has(a))
   if (saved.length > 0) return saved
 
-  // Pick a maximal conflict-free set starting with the currently selected/active account.
+  // Pick eligible accounts with valid configured egresses; only deduplicate shared egresses when strict mode is enabled.
   const ordered = [...state.accounts].sort((a, b) => {
     if (a.account === state.selectedAccount) return -1
     if (b.account === state.selectedAccount) return 1
@@ -173,9 +173,11 @@ function computeInitialPoolSelection(state: QuotaState): string[] {
     if (state.configuredEgresses.length > 0 && !cfg) continue
     const endpoint = p?.endpoint ?? (cfg ? `${cfg.host}:${cfg.port}` : null)
     const expectedIp = p?.expectedIp ?? cfg?.expectedIp ?? null
-    if (usedIds.has(egId)) continue
-    if (endpoint && usedEndpoints.has(endpoint)) continue
-    if (expectedIp && usedIps.has(expectedIp)) continue
+    if (state.requireIndependentEgress) {
+      if (usedIds.has(egId)) continue
+      if (endpoint && usedEndpoints.has(endpoint)) continue
+      if (expectedIp && usedIps.has(expectedIp)) continue
+    }
     picked.push(a.account)
     usedIds.add(egId)
     if (endpoint) usedEndpoints.add(endpoint)
@@ -470,7 +472,7 @@ export default function Panel() {
       ) : null}
 
       {showPoolWarnings && pool ? (
-        <Callout tone="warning" title="独立出口校验异常" icon="warning">
+        <Callout tone="warning" title={state.requireIndependentEgress ? '独立出口校验异常' : '出口配置异常'} icon="warning">
           <Text size="xs">{pool.warnings.join('；')}</Text>
         </Callout>
       ) : null}
@@ -515,9 +517,15 @@ export default function Panel() {
 
         <Text size="xs" muted>
           {selectionMode === 'pool'
-            ? '勾选参与并发池的账号（须绑定互不冲突的独立出口）；额度与跨设备会话仅轮询当前查看账号。'
+            ? state.requireIndependentEgress
+              ? '勾选参与并发池的账号（已开启严格独立出口校验）；额度与跨设备会话仅轮询当前查看账号。'
+              : '勾选参与并发池的账号（支持共用已配置出口）；额度与跨设备会话仅轮询当前查看账号。'
             : '点击账号切换全局活跃账号（关闭并发池），并仅拉取该账号的额度与跨设备会话。'}
         </Text>
+
+        {selectionMode === 'pool' && !state.requireIndependentEgress && state.sharedEgressNotice ? (
+          <Text size="xs" muted>{`共用出口：${state.sharedEgressNotice}`}</Text>
+        ) : null}
 
         {showLoginCard ? (
           <Card
@@ -745,7 +753,11 @@ export default function Panel() {
                         {`并发 ${poolInfo.activeLeases}/${poolInfo.maxConcurrent}`}
                       </Badge>
                     ) : null}
-                    {hasConflict ? <Badge tone="danger">出口冲突</Badge> : null}
+                    {hasConflict ? (
+                      <Badge tone="danger">
+                        {state.requireIndependentEgress ? '出口冲突' : '出口无效'}
+                      </Badge>
+                    ) : null}
                     {poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
                       <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
                     ) : null}
@@ -799,7 +811,7 @@ export default function Panel() {
               selectedPoolInfo &&
               selectedPoolInfo.enabled &&
               !selectedPoolInfo.independentEgressOk ? (
-                <Badge tone="danger">独立出口异常</Badge>
+                <Badge tone="danger">{state.requireIndependentEgress ? '独立出口异常' : '出口异常'}</Badge>
               ) : null}
               {snap?.egressId ? (
                 <Badge tone="neutral">

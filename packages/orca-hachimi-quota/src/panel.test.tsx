@@ -48,14 +48,35 @@ const IDLE_LOGIN: LoginFlowState = {
 
 function makePool(
   mode: 'single' | 'pool',
-  opts: { conflictOnC?: boolean; cooldownOnB?: number; enabledAccounts?: string[] } = {}
+  opts: {
+    conflictOnC?: boolean
+    requireIndependentEgress?: boolean
+    cooldownOnB?: number
+    enabledAccounts?: string[]
+  } = {}
 ): PoolStatusSnapshot {
   const enabledList = opts.enabledAccounts ?? ['a@example.com', 'b@example.com']
+  const requireIndependentEgress = opts.requireIndependentEgress === true
+  const sharesUsAgy =
+    Boolean(opts.conflictOnC) && enabledList.includes('a@example.com') && enabledList.includes('c@example.com')
+  const sharedGroups = sharesUsAgy
+    ? [
+        {
+          reason: 'shared_egress_id' as const,
+          key: 'us-agy',
+          accounts: ['a@example.com', 'c@example.com'],
+          detail: 'a@example.com、c@example.com 共用出口 us-agy'
+        }
+      ]
+    : []
   return {
     mode,
     defaultMaxConcurrent: 14,
+    requireIndependentEgress,
     enabledAccounts: enabledList,
     configuredEgresses: SAMPLE_EGRESSES,
+    sharedEgressGroups: sharedGroups,
+    sharedEgressNotice: sharedGroups[0]?.detail ?? null,
     totalActiveLeases: 3,
     totalCapacity: enabledList.length * 14,
     enabledCount: enabledList.length,
@@ -99,14 +120,14 @@ function makePool(
         ? {
             'c@example.com': {
               account: 'c@example.com',
-              enabled: false,
-              eligible: false,
+              enabled: enabledList.includes('c@example.com'),
+              eligible: enabledList.includes('c@example.com') && !requireIndependentEgress,
               ineligibleReasons: [],
               egressId: 'us-agy',
               endpoint: '198.51.100.10:8001',
               expectedIp: '203.0.113.10',
-              independentEgressOk: true,
-              independentEgressReason: null,
+              independentEgressOk: !requireIndependentEgress,
+              independentEgressReason: requireIndependentEgress ? 'shared egressId "us-agy" with a@example.com' : null,
               activeLeases: 0,
               maxConcurrent: 14,
               cooldownUntilMs: null,
@@ -148,6 +169,7 @@ function makeState(
   used7d: number,
   opts: {
     mode?: 'single' | 'pool'
+    requireIndependentEgress?: boolean
     enabledAccounts?: string[]
     conflictOnC?: boolean
     cooldownOnB?: number
@@ -156,9 +178,11 @@ function makeState(
   } = {}
 ): QuotaState {
   const mode = opts.mode ?? 'single'
+  const requireIndependentEgress = opts.requireIndependentEgress === true
   const enabledAccounts = opts.enabledAccounts ?? ['a@example.com', 'b@example.com']
   const pool = makePool(mode, {
     conflictOnC: opts.conflictOnC,
+    requireIndependentEgress,
     cooldownOnB: opts.cooldownOnB,
     enabledAccounts
   })
@@ -191,9 +215,14 @@ function makeState(
     selectedAccount: selected,
     activeAccount: selected,
     selectionMode: mode,
+    requireIndependentEgress,
     enabledAccounts,
     configuredEgresses: SAMPLE_EGRESSES,
-    egressConflicts: opts.conflictOnC ? { 'c@example.com': ['与 a@example.com 共用出口 us-agy'] } : {},
+    egressConflicts:
+      requireIndependentEgress && opts.conflictOnC
+        ? { 'c@example.com': ['与 a@example.com 共用出口 us-agy'] }
+        : {},
+    sharedEgressNotice: pool.sharedEgressNotice,
     cordisHardcodeWarning: opts.cordisHardcodeWarning ?? null,
     loginFlow: opts.loginFlow ?? IDLE_LOGIN,
     accounts: [
@@ -241,10 +270,11 @@ function makeState(
   }
 }
 
-test('switches between single mode and multi-select pool mode, surfaces cordis warning and egress conflict, and inspects accounts without changing pool', async () => {
+test('allows checking shared-egress accounts by default in pool mode, enforces conflicts only under strict requireIndependentEgress=true, and inspects accounts without changing pool', async () => {
   let state = makeState('a@example.com', 12, 3, {
     mode: 'single',
     conflictOnC: true,
+    requireIndependentEgress: false,
     cordisHardcodeWarning: {
       filePath: '~/.dsh/profiles/acp/cordis.patch.yml',
       fields: ['account'],
@@ -267,7 +297,7 @@ test('switches between single mode and multi-select pool mode, surfaces cordis w
       'account.reload': () => state,
       'mode.setSingleAccount': ({ account }) => {
         singleCalls.push(account)
-        state = makeState(account, 42, 9, { mode: 'single', conflictOnC: true })
+        state = makeState(account, 42, 9, { mode: 'single', conflictOnC: true, requireIndependentEgress: false })
         return state
       },
       'mode.setPoolMode': ({ enabledAccounts }) => {
@@ -276,6 +306,7 @@ test('switches between single mode and multi-select pool mode, surfaces cordis w
           mode: 'pool',
           enabledAccounts,
           conflictOnC: true,
+          requireIndependentEgress: false,
           cooldownOnB: 45_000
         })
         return state
@@ -285,7 +316,8 @@ test('switches between single mode and multi-select pool mode, surfaces cordis w
         state = makeState(account, 77, 15, {
           mode: 'pool',
           enabledAccounts: state.enabledAccounts,
-          conflictOnC: true
+          conflictOnC: true,
+          requireIndependentEgress: false
         })
         return state
       }
@@ -304,27 +336,42 @@ test('switches between single mode and multi-select pool mode, surfaces cordis w
   assert.deepEqual(singleCalls, ['b@example.com'])
   assert.ok(view.find({ text: '已用 42%' }))
 
-  // Toggle top mode to 多选（并发池）
+  // Toggle top mode to 多选（并发池）-> default allows shared egress, so c@example.com is NOT blocked!
   await view.press({ type: 'Button', text: '多选（并发池）' })
   assert.equal(poolCalls.length, 1)
   assert.ok(view.find({ text: '并发池' }))
-  assert.ok(view.find({ text: '出口冲突' }))
-  assert.ok(view.find({ text: '与 a@example.com 共用出口 us-agy' }))
+  assert.equal(view.find({ text: '出口冲突' }), null)
   assert.ok(view.find({ text: '冷却 45s' }))
 
-  // Conflicting account c@example.com checkbox is disabled
-  const cBox = view.find({ type: 'Checkbox', label: 'c@example.com' })
-  assert.ok(cBox)
-  assert.equal(cBox.disabled, true)
+  // Shared-egress account c@example.com checkbox is ENABLED and can be checked cleanly!
+  const cBoxDefault = view.find({ type: 'Checkbox', label: 'c@example.com' })
+  assert.ok(cBoxDefault)
+  assert.equal(cBoxDefault.disabled, false)
 
-  // Uncheck b@example.com from pool -> calls mode.setPoolMode with ['a@example.com']
-  await view.toggle({ type: 'Checkbox', label: 'b@example.com' })
-  assert.deepEqual(poolCalls.at(-1), ['a@example.com'])
+  await view.toggle({ type: 'Checkbox', label: 'c@example.com' })
+  assert.deepEqual(poolCalls.at(-1), ['a@example.com', 'b@example.com', 'c@example.com'])
+  assert.ok(view.find({ text: /共用出口：a@example\.com、c@example\.com 共用出口 us-agy/ }))
 
-  // Inspect a@example.com -> calls account.inspect without modifying pool
+  // Inspect another account -> calls account.inspect without modifying pool
   await view.press({ type: 'Button', text: '查看' })
   assert.equal(inspectCalls.length, 1)
   assert.ok(view.find({ text: '已用 77%' }))
+
+  // If user manually enables strict requireIndependentEgress=true, conflicting c@example.com IS blocked
+  await view.post(
+    'quota.updated',
+    makeState('a@example.com', 55, 11, {
+      mode: 'pool',
+      enabledAccounts: ['a@example.com', 'b@example.com'],
+      conflictOnC: true,
+      requireIndependentEgress: true
+    })
+  )
+  assert.ok(view.find({ text: '出口冲突' }))
+  assert.ok(view.find({ text: '与 a@example.com 共用出口 us-agy' }))
+  const cBoxStrict = view.find({ type: 'Checkbox', label: 'c@example.com' })
+  assert.ok(cBoxStrict)
+  assert.equal(cBoxStrict.disabled, true)
 
   // Refresh button works
   await view.press({ label: '刷新当前账号额度' })

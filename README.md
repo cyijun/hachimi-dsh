@@ -126,13 +126,12 @@ $GEM_CLI devices [--account <your-email>] [--json]
 
 默认保持单账号模式（`mode: "single"`，完全兼容 `active-account.json`）。当需要在多会话 / 多进程场景下提升总并发并自动规避单账号 Janus 15 并发上限时，可启用多账号并发池（默认单账号并发软上限 **14**）：
 
-### 硬性前提：账号必须独立出口
+### 出口校验策略（默认允许共用已配置出口）
 
-在 `pool` 模式下，每个启用的账号必须同时满足：
-1. `auth.json` 中显式配置了非空 `egressId`，且该出口在 `$HACHIMI_ROOT/private/guard.json` 中存在有效配置；
-2. 任意两个启用账号**不得共用同一 `egressId`**，也**不得解析到相同的代理出口端点（`host:port` 或 `expectedIp` 冲突）**。
-
-任何不满足独立出口条件的账号会被标记为 `ineligible` 并附明确原因，`gem pool status` / `enable` / `set` 均会显式拦截或告警，**绝不静默允许共享出口入池**。
+在 `pool` 模式下，默认保持 fail-closed 代理校验，但**默认允许多个账号共用同一出口**（`requireIndependentEgress: false`）：
+1. 每个启用的账号必须具备有效 `auth.json` 且显式绑定了 `$HACHIMI_ROOT/private/guard.json` 中存在的有效 `egressId`（严禁无代理裸连）；
+2. 当多个已勾选账号共用同一 `egressId` / 代理 `host:port` / `expectedIp` 时，后端与 Orca 插件均默认判定 `eligible` 并正常调度，仅返回非阻断的 `sharedEgressGroups` / `sharedEgressNotice` 提示；
+3. 如需恢复严格的一号一独立出口限制，可在 `$HACHIMI_ROOT/state/account-pool.json` 中显式设置 `"requireIndependentEgress": true`（或运行 `gem pool set --require-independent-egress true`），此时共享出口会被严格阻断。
 
 ### CLI 管理命令（纯本地操作，零网络请求）
 
@@ -150,9 +149,10 @@ $GEM_CLI egress list --json
 $GEM_CLI pool set <account-a@example.com> --max 14 --enabled true
 $GEM_CLI pool set <account-b@example.com> --max 14 --enabled true
 
-# 配置/清空多选并发池白名单 enabledAccounts（写入前严格校验独立出口，冲突拒绝保存）
+# 配置/清空多选并发池白名单 enabledAccounts（默认允许共用已配置出口；可按需加 --require-independent-egress true 启用严格独立出口校验）
 $GEM_CLI pool set --accounts <account-a@example.com>,<account-b@example.com> --json
 $GEM_CLI pool set --clear-accounts --json
+$GEM_CLI pool set --require-independent-egress false --json
 
 # 开启 / 关闭并发池（原子 0600 写入 $HACHIMI_ROOT/state/account-pool.json）
 $GEM_CLI pool enable --accounts <account-a@example.com>,<account-b@example.com> --json
@@ -195,11 +195,11 @@ $GEM_CLI pool disable --json
 
 ---
 
-## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.0）
+## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.2）
 
 单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看当前查看账号的 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，支持：
-- **面板内发起 S256 PKCE 登录**：从 `guard.json` 选择脱敏独立出口，支持浏览器回调与 `--no-browser` 手动粘贴回调 URL/授权码，支持取消与超时回收；
-- **顶部「单选（单账号）」↔「多选（并发池）」模式切换**：单选模式点击即切换全局活跃账号并关闭并发池；多选模式通过复选框管理 `enabledAccounts` 并发池白名单（自动拦截独立出口/代理端点/出口 IP 冲突），并可单独点击「查看」切换下方详情账号；
+- **面板内发起 S256 PKCE 登录**：从 `guard.json` 选择脱敏出口，支持浏览器回调与 `--no-browser` 手动粘贴回调 URL/授权码，支持取消与超时回收；
+- **顶部「单选（单账号）」↔「多选（并发池）」模式切换**：单选模式点击即切换全局活跃账号并关闭并发池；多选模式通过复选框管理 `enabledAccounts` 并发池白名单（**默认允许多个账号共用同一已配置出口**，仅对缺失/无效 `guard.json` 出口拦截，或在用户手动设置 `requireIndependentEgress: true` 时回退为严格独立出口阻断），并可单独点击「查看」切换下方详情账号；
 - **严格轮询不变量与最小权限**：无论单选还是多选并发池，定时轮询（默认每 5 分钟）与手动刷新永远**只查询当前查看的 1 个账号**；状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`（零新增权限）。
 
 `packages/orca-hachimi-quota/src/worker.ts` 优先通过 monorepo 相对路径定位同仓 `packages/gem-runtime/gem/gem-cli.ts`，找不到时依次回退到插件设置 `gemCliPath` 与 `~/Documents/workspace/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`，克隆单仓后在 macOS / Windows / Linux 均可开箱运行。

@@ -101,9 +101,12 @@ export function formatAccountsMarkdown({
   const modeLabel = poolStatus.mode === 'pool' ? '多选并发池' : '单选单账号';
   const lines = [
     '### Hachimi Accounts',
-    `- Pool mode: \`${poolStatus.mode}\` (${modeLabel}, default max concurrent: \`${poolStatus.defaultMaxConcurrent}\`, active leases: \`${poolStatus.totalActiveLeases}/${poolStatus.totalCapacity}\`)`,
+    `- Pool mode: \`${poolStatus.mode}\` (${modeLabel}, default max concurrent: \`${poolStatus.defaultMaxConcurrent}\`, active leases: \`${poolStatus.totalActiveLeases}/${poolStatus.totalCapacity}\`, requireIndependentEgress: \`${poolStatus.requireIndependentEgress ? 'true' : 'false'}\`)`,
     ...(Array.isArray(poolStatus.enabledAccounts) && poolStatus.enabledAccounts.length > 0
       ? [`- Pool enabled accounts (${poolStatus.enabledAccounts.length}): ${poolStatus.enabledAccounts.map((e) => `\`${e}\``).join(', ')}`]
+      : []),
+    ...(poolStatus.sharedEgressNotice && !poolStatus.requireIndependentEgress
+      ? [`- Shared egress info: ${poolStatus.sharedEgressNotice}`]
       : []),
     `- Active account: \`${active || 'none'}\``,
     `- Session bound account: \`${sessionAccount || 'unbound'}\``,

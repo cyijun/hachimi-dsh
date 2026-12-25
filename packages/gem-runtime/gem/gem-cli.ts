@@ -31,6 +31,7 @@ import {
   evaluatePoolStatus,
   listConfiguredEgresses,
   parseStrictMaxConcurrent,
+  savePoolConfig,
   setPoolAccountConfig,
   setPoolEnabledAccounts,
   type PoolStatusSnapshot,
@@ -145,12 +146,12 @@ Usage:
   gem auth status [--with-quota]                       Alias for auth list
   gem auth use <email>                                 Set default active account
   gem auth remove <email> [--yes]                      Remove stored account credentials
-  gem pool status [--json]                             Show concurrency pool mode, leases & independent egress health
-  gem pool enable [--accounts <a,b,...>] [--clear-accounts] [--json]
-                                                       Enable multi-account pool mode (requires independent egress)
+  gem pool status [--json]                             Show concurrency pool mode, leases & egress health
+  gem pool enable [--accounts <a,b,...>] [--clear-accounts] [--require-independent-egress true|false] [--json]
+                                                       Enable multi-account pool mode (shared egress allowed by default)
   gem pool disable [--json]                            Disable pool mode and return to single-account mode
   gem pool set <email> [--max <1-15>] [--enabled true|false] [--json]
-  gem pool set --accounts <a,b,...> | --clear-accounts [--json]
+  gem pool set --accounts <a,b,...> | --clear-accounts [--require-independent-egress true|false] [--json]
                                                        Configure per-account concurrency cap or pool enabledAccounts whitelist
   gem egress list [--json]                             List configured non-sensitive egress exits from guard.json
   gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
@@ -293,11 +294,20 @@ Usage:
         .filter(Boolean);
     };
 
+    const parseBoolFlag = (raw: string | boolean | undefined, name: string): boolean | undefined | 'invalid' => {
+      if (raw === undefined) return undefined;
+      const val = typeof raw === 'boolean' ? String(raw) : String(raw).trim().toLowerCase();
+      if (val === 'true' || val === '1') return true;
+      if (val === 'false' || val === '0') return false;
+      stderr(`Invalid --${name} value "${String(raw)}": expected true or false\n`);
+      return 'invalid';
+    };
+
     const formatPoolText = (st: PoolStatusSnapshot): string => {
       const whitelistSuffix =
         st.enabledAccounts !== null ? `, whitelist=${st.enabledAccounts.join(',') || '(empty)'}` : '';
       const lines = [
-        `Pool mode: ${st.mode} (defaultMaxConcurrent=${st.defaultMaxConcurrent}, activeAccount=${st.activeAccount || 'none'}${whitelistSuffix})`,
+        `Pool mode: ${st.mode} (defaultMaxConcurrent=${st.defaultMaxConcurrent}, requireIndependentEgress=${st.requireIndependentEgress ? 'true' : 'false'}, activeAccount=${st.activeAccount || 'none'}${whitelistSuffix})`,
         `Capacity: ${st.totalActiveLeases}/${st.totalCapacity} active leases (eligible: ${st.eligibleCount}/${st.enabledCount} enabled)`,
       ];
       if (!st.accounts.length) {
@@ -314,6 +324,9 @@ Usage:
             `  ${a.account} [${stateTag}]${activeTag}  leases=${a.activeLeases}/${a.maxConcurrent}  egress=${egressDetail}  cooldown=${cdText}`,
           );
         }
+      }
+      if (st.sharedEgressNotice && !st.requireIndependentEgress) {
+        lines.push(`Shared egress info (non-blocking): ${st.sharedEgressNotice}`);
       }
       if (st.warnings.length > 0) {
         lines.push('Warnings:');
@@ -335,13 +348,18 @@ Usage:
     }
 
     if (sub === 'enable') {
+      const reqInd = parseBoolFlag(flags['require-independent-egress'], 'require-independent-egress');
+      if (reqInd === 'invalid') return 2;
       const accountsOpt =
         flags['clear-accounts']
           ? null
           : flags.accounts !== undefined
             ? parseAccountsFlag(flags.accounts)
             : undefined;
-      const res = enablePoolMode(root, accountsOpt !== undefined ? { accounts: accountsOpt } : {});
+      const res = enablePoolMode(root, {
+        ...(accountsOpt !== undefined ? { accounts: accountsOpt } : {}),
+        ...(reqInd !== undefined ? { requireIndependentEgress: reqInd } : {}),
+      });
       if (flags.json) {
         stdout(JSON.stringify(res, null, 2) + '\n');
       } else if (!res.ok) {
@@ -365,9 +383,13 @@ Usage:
     }
 
     if (sub === 'set') {
+      const reqInd = parseBoolFlag(flags['require-independent-egress'], 'require-independent-egress');
+      if (reqInd === 'invalid') return 2;
       if (flags['clear-accounts'] || flags.accounts !== undefined) {
         const accountsVal = flags['clear-accounts'] ? null : parseAccountsFlag(flags.accounts);
-        const res = setPoolEnabledAccounts(root, accountsVal);
+        const res = setPoolEnabledAccounts(root, accountsVal, {
+          ...(reqInd !== undefined ? { requireIndependentEgress: reqInd } : {}),
+        });
         if (flags.json) {
           stdout(JSON.stringify(res, null, 2) + '\n');
         } else if (!res.ok) {
@@ -376,15 +398,26 @@ Usage:
           const listDesc =
             res.status.enabledAccounts !== null
               ? res.status.enabledAccounts.join(', ')
-              : '(cleared — all independent-egress accounts)';
+              : '(cleared — all valid-egress accounts)';
           stdout(`Updated pool enabledAccounts: ${listDesc}\n`);
         }
         return res.ok ? 0 : 1;
       }
 
       const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      if (!target && reqInd !== undefined) {
+        const res = savePoolConfig(root, { requireIndependentEgress: reqInd });
+        if (flags.json) {
+          stdout(JSON.stringify(res, null, 2) + '\n');
+        } else if (!res.ok) {
+          stderr(`${res.error}\n`);
+        } else {
+          stdout(`Updated requireIndependentEgress=${res.status.requireIndependentEgress ? 'true' : 'false'}\n`);
+        }
+        return res.ok ? 0 : 1;
+      }
       if (!target) {
-        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false] | --accounts <a,b,...> | --clear-accounts\n');
+        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false] | --accounts <a,b,...> | --clear-accounts | --require-independent-egress true|false\n');
         return 2;
       }
       let maxConcurrent: number | undefined;

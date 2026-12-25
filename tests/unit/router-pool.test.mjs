@@ -633,4 +633,80 @@ describe('router.mjs pool scheduling: session affinity, leases, first-turn overf
       rmSync(stateDir, { recursive: true, force: true });
     }
   });
+
+  it('schedules multiple accounts sharing the same egressId by default (requireIndependentEgress=false) in pool mode', async () => {
+    const hachimiRoot = setupPoolRoot();
+    const stateDir = mkdtempSync(join(tmpdir(), 'hachimi-pool-shared-router-'));
+    // Re-bind beta@example.com to the SAME egressId eg-alpha as alpha@example.com
+    writeGemAuth(hachimiRoot, 'beta@example.com', {
+      account: 'beta@example.com',
+      egressId: 'eg-alpha',
+      deviceId: 'dev-beta',
+      access_token: 'SECRET_BETA_ACCESS',
+      refresh_token: 'SECRET_BETA_REFRESH',
+      expires_at: Date.now() + 3600_000,
+    });
+
+    const enabled = enablePoolMode(hachimiRoot, { accounts: ['alpha@example.com', 'beta@example.com'] });
+    assert.equal(enabled.ok, true);
+    assert.equal(enabled.status.requireIndependentEgress, false);
+    assert.equal(enabled.status.eligibleCount, 2);
+    assert.match(enabled.status.sharedEgressNotice || '', /eg-alpha/);
+
+    const scheduled = [];
+    let proc;
+    try {
+      proc = startMockRouter({
+        hachimiRoot,
+        stateDir,
+        runnerFactory: ({ officialAuth, onEvent }) => ({
+          async startTurn() {
+            scheduled.push({ account: officialAuth.accountEmail, egressId: officialAuth.egressId });
+            onEvent({ type: 'text_delta', delta: `shared-${officialAuth.accountEmail}` });
+            onEvent({ type: 'result', is_error: false });
+          },
+          close() {},
+        }),
+      });
+
+      for (let i = 1; i <= 2; i++) {
+        proc.send({ jsonrpc: '2.0', id: i * 10, method: 'session/new', params: { cwd: '/tmp', mcpServers: [] } });
+        const sid = (await proc.waitFor((m) => m.id === i * 10)).result.sessionId;
+        proc.send({
+          jsonrpc: '2.0',
+          id: i * 10 + 1,
+          method: 'session/prompt',
+          params: { sessionId: sid, prompt: [{ type: 'text', text: `shared-msg-${i}` }] },
+        });
+        assert.equal((await proc.waitFor((m) => m.id === i * 10 + 1)).result.stopReason, 'end_turn');
+      }
+
+      assert.deepEqual(
+        scheduled.map((x) => x.account),
+        ['alpha@example.com', 'beta@example.com'],
+      );
+      assert.deepEqual(
+        scheduled.map((x) => x.egressId),
+        ['eg-alpha', 'eg-alpha'],
+      );
+
+      proc.send({
+        jsonrpc: '2.0',
+        id: 88,
+        method: 'session/prompt',
+        params: { sessionId: 'sess-1', prompt: [{ type: 'text', text: '/hachimi-account' }] },
+      });
+      await proc.waitFor((m) => m.id === 88);
+      const acctUpdate = proc.received.find(
+        (m) => m.method === 'session/update' && m.params?.update?.content?.text?.includes('### Hachimi Accounts'),
+      );
+      assert.ok(acctUpdate);
+      assert.match(acctUpdate.params.update.content.text, /requireIndependentEgress: `false`/);
+      assert.match(acctUpdate.params.update.content.text, /Shared egress info: .*eg-alpha/);
+    } finally {
+      if (proc) await proc.close().catch(() => {});
+      rmSync(hachimiRoot, { recursive: true, force: true });
+      rmSync(stateDir, { recursive: true, force: true });
+    }
+  });
 });

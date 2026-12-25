@@ -21,7 +21,8 @@ import type {
   PoolMode,
   PoolStatusSnapshot,
   QuotaState,
-  QuotaWindow
+  QuotaWindow,
+  SharedEgressGroup
 } from './protocol'
 
 const STORAGE_STATE_KEY = 'hachimiQuotaState'
@@ -108,8 +109,11 @@ interface RawConfiguredEgressOutput {
 interface RawPoolStatusOutput {
   mode?: unknown
   defaultMaxConcurrent?: unknown
+  requireIndependentEgress?: unknown
   enabledAccounts?: unknown
   configuredEgresses?: unknown
+  sharedEgressGroups?: unknown
+  sharedEgressNotice?: unknown
   totalActiveLeases?: unknown
   totalCapacity?: unknown
   enabledCount?: unknown
@@ -635,10 +639,30 @@ export function normalizeConfiguredEgresses(raw: unknown): ConfiguredEgressInfo[
   return list
 }
 
+function normalizeSharedEgressGroups(raw: unknown): SharedEgressGroup[] {
+  if (!Array.isArray(raw)) return []
+  const out: SharedEgressGroup[] = []
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const reason = rec.reason
+    if (reason !== 'shared_egress_id' && reason !== 'shared_endpoint' && reason !== 'shared_expected_ip') continue
+    const key = toOptionalString(rec.key)
+    const detail = toOptionalString(rec.detail)
+    const accounts = Array.isArray(rec.accounts)
+      ? rec.accounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
+      : []
+    if (!key || !detail || accounts.length < 2) continue
+    out.push({ reason, key, accounts, detail })
+  }
+  return out
+}
+
 export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnapshot | null {
   if (!raw || typeof raw !== 'object') return null
   const rec = raw as RawPoolStatusOutput
   const mode: PoolMode = rec.mode === 'pool' ? 'pool' : 'single'
+  const requireIndependentEgress = rec.requireIndependentEgress === true
   const defaultMaxRaw = toFiniteNumber(rec.defaultMaxConcurrent)
   const defaultMaxConcurrent =
     defaultMaxRaw !== null && defaultMaxRaw >= 1 ? Math.trunc(defaultMaxRaw) : DEFAULT_MAX_CONCURRENT
@@ -683,6 +707,10 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
     ? rec.enabledAccounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((x) => x.trim())
     : null
   const configuredEgresses = normalizeConfiguredEgresses(rec.configuredEgresses)
+  const sharedEgressGroups = normalizeSharedEgressGroups(rec.sharedEgressGroups)
+  const sharedEgressNotice =
+    toOptionalString(rec.sharedEgressNotice) ??
+    (sharedEgressGroups.length > 0 ? sharedEgressGroups.map((g) => g.detail).join('；') : null)
 
   const totalActiveRaw = toFiniteNumber(rec.totalActiveLeases)
   const totalCapRaw = toFiniteNumber(rec.totalCapacity)
@@ -695,8 +723,11 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
   return {
     mode,
     defaultMaxConcurrent,
+    requireIndependentEgress,
     enabledAccounts,
     configuredEgresses,
+    sharedEgressGroups,
+    sharedEgressNotice,
     totalActiveLeases: totalActiveRaw !== null && totalActiveRaw >= 0 ? Math.trunc(totalActiveRaw) : 0,
     totalCapacity: totalCapRaw !== null && totalCapRaw >= 0 ? Math.trunc(totalCapRaw) : 0,
     enabledCount: enabledRaw !== null && enabledRaw >= 0 ? Math.trunc(enabledRaw) : 0,
@@ -708,14 +739,16 @@ export function normalizePoolStatus(raw: unknown, nowMs: number): PoolStatusSnap
 }
 
 /**
- * Compute per-account independent-egress conflicts against the currently checked pool accounts
- * so the panel can immediately highlight and block conflicting combinations.
+ * Compute per-account blocking egress errors.
+ * - Always flags missing/invalid guard.json egress (fail-closed, no direct bare relay).
+ * - Only flags shared egressId / proxy host:port / expectedIp when `requireIndependentEgress === true`.
  */
 export function computeEgressConflicts(
   accounts: GemAccountInfo[],
   pool: PoolStatusSnapshot | null,
   configuredEgresses: ConfiguredEgressInfo[],
-  enabledAccounts: string[]
+  enabledAccounts: string[],
+  requireIndependentEgress = false
 ): Record<string, string[]> {
   const egressById = new Map<string, ConfiguredEgressInfo>()
   for (const e of configuredEgresses) {
@@ -738,7 +771,7 @@ export function computeEgressConflicts(
     const expectedIp = p?.expectedIp ?? cfg?.expectedIp ?? null
     let missingReason: string | null = null
     if (!egressId) {
-      missingReason = '未绑定独立出口（缺少 egressId）'
+      missingReason = '未绑定有效出口（缺少 egressId）'
     } else if (configuredEgresses.length > 0 && !cfg) {
       missingReason = `出口 ${egressId} 未在 guard.json 中配置`
     } else if (
@@ -761,7 +794,7 @@ export function computeEgressConflicts(
     const reasons: string[] = []
     if (mine.missingReason) {
       reasons.push(mine.missingReason)
-    } else {
+    } else if (requireIndependentEgress) {
       for (const other of checkedSet) {
         if (other === a.account) continue
         const peer = metaByAccount.get(other)
@@ -950,16 +983,22 @@ function readPersistedPool(raw: unknown): PoolStatusSnapshot | null {
       }
     }
   }
+  const sharedEgressGroups = normalizeSharedEgressGroups(rec.sharedEgressGroups)
   return {
     mode: rec.mode,
     defaultMaxConcurrent:
       typeof rec.defaultMaxConcurrent === 'number' && rec.defaultMaxConcurrent >= 1
         ? rec.defaultMaxConcurrent
         : DEFAULT_MAX_CONCURRENT,
+    requireIndependentEgress: rec.requireIndependentEgress === true,
     enabledAccounts: Array.isArray(rec.enabledAccounts)
       ? rec.enabledAccounts.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : null,
     configuredEgresses: normalizeConfiguredEgresses(rec.configuredEgresses),
+    sharedEgressGroups,
+    sharedEgressNotice:
+      toOptionalString(rec.sharedEgressNotice) ??
+      (sharedEgressGroups.length > 0 ? sharedEgressGroups.map((g) => g.detail).join('；') : null),
     totalActiveLeases: typeof rec.totalActiveLeases === 'number' ? rec.totalActiveLeases : 0,
     totalCapacity: typeof rec.totalCapacity === 'number' ? rec.totalCapacity : 0,
     enabledCount: typeof rec.enabledCount === 'number' ? rec.enabledCount : 0,
@@ -1119,6 +1158,7 @@ function clonePool(pool: PoolStatusSnapshot | null): PoolStatusSnapshot | null {
     ...pool,
     enabledAccounts: pool.enabledAccounts ? [...pool.enabledAccounts] : null,
     configuredEgresses: pool.configuredEgresses.map((e) => ({ ...e })),
+    sharedEgressGroups: pool.sharedEgressGroups.map((g) => ({ ...g, accounts: [...g.accounts] })),
     warnings: [...pool.warnings],
     accountsByEmail
   }
@@ -1199,9 +1239,11 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     selectedAccount: null,
     activeAccount: null,
     selectionMode: 'single',
+    requireIndependentEgress: false,
     enabledAccounts: [],
     configuredEgresses: [],
     egressConflicts: {},
+    sharedEgressNotice: null,
     cordisHardcodeWarning: null,
     loginFlow: createIdleLoginFlow(),
     accounts: [],
@@ -1240,6 +1282,8 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
   function syncDerivedPoolState(explicitEgresses?: ConfiguredEgressInfo[] | null): void {
     const pool = state.pool
     state.selectionMode = pool?.mode === 'pool' ? 'pool' : 'single'
+    state.requireIndependentEgress = pool?.requireIndependentEgress === true
+    state.sharedEgressNotice = pool?.sharedEgressNotice ?? null
     if (explicitEgresses && explicitEgresses.length > 0) {
       state.configuredEgresses = explicitEgresses
     } else if (pool && pool.configuredEgresses.length > 0) {
@@ -1260,7 +1304,8 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       state.accounts,
       state.pool,
       state.configuredEgresses,
-      state.enabledAccounts
+      state.enabledAccounts,
+      state.requireIndependentEgress
     )
   }
 

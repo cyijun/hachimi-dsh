@@ -292,66 +292,83 @@ test('only polls the active/selected account, loads pure-local pool concurrency,
   ctrl.dispose()
 })
 
-test('setPoolMode saves multi-account pool with ZERO network requests, rejects egress conflicts without breaking state, and inspectAccount polls ONLY inspected account', async () => {
+test('setPoolMode allows shared egress by default with ZERO network requests, rejects shared egress only when requireIndependentEgress=true, and inspectAccount polls ONLY inspected account', async () => {
   const calls: string[][] = []
   let mode: 'single' | 'pool' = 'single'
+  let requireIndependentEgress = false
   let enabledAccounts: string[] | null = null
 
-  const makePoolJson = () => ({
-    mode,
-    defaultMaxConcurrent: 14,
-    enabledAccounts,
-    configuredEgresses: [
-      { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
-      { egressId: 'eg-b', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'B', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
-    ],
-    totalActiveLeases: 1,
-    totalCapacity: enabledAccounts ? enabledAccounts.length * 14 : 14,
-    enabledCount: enabledAccounts ? enabledAccounts.length : 1,
-    eligibleCount: enabledAccounts ? enabledAccounts.length : 1,
-    warnings: [],
-    accounts: [
-      {
-        account: 'a@example.com',
-        enabled: !enabledAccounts || enabledAccounts.includes('a@example.com'),
-        eligible: true,
-        ineligibleReasons: [],
-        egressId: 'eg-a',
-        endpoint: '198.51.100.1:8001',
-        expectedIp: '203.0.113.1',
-        independentEgress: { ok: true, reason: null },
-        activeLeases: 1,
-        maxConcurrent: 14,
-        cooldownRemainingMs: 0
-      },
-      {
-        account: 'b@example.com',
-        enabled: !enabledAccounts || enabledAccounts.includes('b@example.com'),
-        eligible: true,
-        ineligibleReasons: [],
-        egressId: 'eg-b',
-        endpoint: '198.51.100.2:8002',
-        expectedIp: '203.0.113.2',
-        independentEgress: { ok: true, reason: null },
-        activeLeases: 0,
-        maxConcurrent: 14,
-        cooldownRemainingMs: 0
-      },
-      {
-        account: 'dup@example.com',
-        enabled: false,
-        eligible: false,
-        ineligibleReasons: [],
-        egressId: 'eg-a',
-        endpoint: '198.51.100.1:8001',
-        expectedIp: '203.0.113.1',
-        independentEgress: { ok: true, reason: null },
-        activeLeases: 0,
-        maxConcurrent: 14,
-        cooldownRemainingMs: 0
-      }
-    ]
-  })
+  const makePoolJson = () => {
+    const sharedGroup =
+      enabledAccounts && enabledAccounts.includes('a@example.com') && enabledAccounts.includes('dup@example.com')
+        ? [
+            {
+              reason: 'shared_egress_id',
+              key: 'eg-a',
+              accounts: ['a@example.com', 'dup@example.com'],
+              detail: 'a@example.com、dup@example.com 共用出口 eg-a'
+            }
+          ]
+        : []
+    return {
+      mode,
+      defaultMaxConcurrent: 14,
+      requireIndependentEgress,
+      enabledAccounts,
+      configuredEgresses: [
+        { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
+        { egressId: 'eg-b', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'B', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
+      ],
+      sharedEgressGroups: sharedGroup,
+      sharedEgressNotice: sharedGroup[0]?.detail ?? null,
+      totalActiveLeases: 1,
+      totalCapacity: enabledAccounts ? enabledAccounts.length * 14 : 14,
+      enabledCount: enabledAccounts ? enabledAccounts.length : 1,
+      eligibleCount: enabledAccounts ? enabledAccounts.length : 1,
+      warnings: [],
+      accounts: [
+        {
+          account: 'a@example.com',
+          enabled: !enabledAccounts || enabledAccounts.includes('a@example.com'),
+          eligible: true,
+          ineligibleReasons: [],
+          egressId: 'eg-a',
+          endpoint: '198.51.100.1:8001',
+          expectedIp: '203.0.113.1',
+          independentEgress: { ok: true, reason: null },
+          activeLeases: 1,
+          maxConcurrent: 14,
+          cooldownRemainingMs: 0
+        },
+        {
+          account: 'b@example.com',
+          enabled: !enabledAccounts || enabledAccounts.includes('b@example.com'),
+          eligible: true,
+          ineligibleReasons: [],
+          egressId: 'eg-b',
+          endpoint: '198.51.100.2:8002',
+          expectedIp: '203.0.113.2',
+          independentEgress: { ok: true, reason: null },
+          activeLeases: 0,
+          maxConcurrent: 14,
+          cooldownRemainingMs: 0
+        },
+        {
+          account: 'dup@example.com',
+          enabled: Boolean(enabledAccounts?.includes('dup@example.com')),
+          eligible: !requireIndependentEgress,
+          ineligibleReasons: [],
+          egressId: 'eg-a',
+          endpoint: '198.51.100.1:8001',
+          expectedIp: '203.0.113.1',
+          independentEgress: { ok: !requireIndependentEgress, reason: null },
+          activeLeases: 0,
+          maxConcurrent: 14,
+          cooldownRemainingMs: 0
+        }
+      ]
+    }
+  }
 
   const runCli: CliRunner = async (args) => {
     calls.push(args)
@@ -372,7 +389,7 @@ test('setPoolMode saves multi-account pool with ZERO network requests, rejects e
     if (args[0] === 'pool' && args[1] === 'enable') {
       const idx = args.indexOf('--accounts')
       const requested = idx !== -1 ? args[idx + 1].split(',') : []
-      if (requested.includes('a@example.com') && requested.includes('dup@example.com')) {
+      if (requireIndependentEgress && requested.includes('a@example.com') && requested.includes('dup@example.com')) {
         return {
           code: 1,
           stderr: '',
@@ -419,22 +436,29 @@ test('setPoolMode saves multi-account pool with ZERO network requests, rejects e
   await ctrl.start()
   assert.equal(calls.filter((c) => c[0] === 'quota').length, 1)
 
-  // Conflicting selection MUST fail cleanly and keep single mode intact
-  const conflictRes = await ctrl.setPoolMode(['a@example.com', 'dup@example.com'])
-  assert.equal(conflictRes.selectionMode, 'single')
-  assert.match(conflictRes.lastError ?? '', /shared egressId/i)
-  assert.equal(calls.filter((c) => c[0] === 'quota').length, 1, 'setPoolMode must make ZERO network requests')
-
-  // Valid pool selection [a, b] succeeds with ZERO network requests and flags dup@example.com in egressConflicts
-  const poolRes = await ctrl.setPoolMode(['a@example.com', 'b@example.com'])
-  assert.equal(poolRes.selectionMode, 'pool')
-  assert.deepEqual(poolRes.enabledAccounts, ['a@example.com', 'b@example.com'])
-  assert.equal(poolRes.lastError, null)
-  assert.ok(poolRes.egressConflicts['dup@example.com']?.some((r) => r.includes('共用出口 eg-a')))
-  assert.equal(poolRes.egressConflicts['b@example.com'], undefined)
+  // Default mode (requireIndependentEgress=false): shared-egress selection [a, dup] SUCCEEDS with ZERO network calls and non-blocking notice
+  const sharedRes = await ctrl.setPoolMode(['a@example.com', 'dup@example.com'])
+  assert.equal(sharedRes.selectionMode, 'pool')
+  assert.equal(sharedRes.requireIndependentEgress, false)
+  assert.deepEqual(sharedRes.enabledAccounts, ['a@example.com', 'dup@example.com'])
+  assert.equal(sharedRes.lastError, null)
+  assert.equal(sharedRes.egressConflicts['dup@example.com'], undefined)
+  assert.match(sharedRes.sharedEgressNotice ?? '', /共用出口 eg-a/)
   assert.equal(calls.filter((c) => c[0] === 'quota').length, 1, 'setPoolMode must make ZERO quota requests')
   assert.equal(calls.filter((c) => c[0] === 'sessions').length, 1, 'setPoolMode must make ZERO sessions requests')
   assert.equal(calls.filter((c) => c[0] === 'devices').length, 1, 'setPoolMode must make ZERO devices requests')
+
+  // Switch to [a, b] and turn on strict requireIndependentEgress=true -> now [a, dup] MUST be rejected without breaking [a, b]
+  await ctrl.setPoolMode(['a@example.com', 'b@example.com'])
+  requireIndependentEgress = true
+  await ctrl.reloadAccountsOnly()
+  const strictState = await ctrl.getState()
+  assert.equal(strictState.requireIndependentEgress, true)
+  assert.ok(strictState.egressConflicts['dup@example.com']?.some((r) => r.includes('共用出口 eg-a')))
+
+  const conflictRes = await ctrl.setPoolMode(['a@example.com', 'dup@example.com'])
+  assert.match(conflictRes.lastError ?? '', /shared egressId/i)
+  assert.deepEqual(conflictRes.enabledAccounts, ['a@example.com', 'b@example.com'])
 
   // Inspect b@example.com in pool mode -> polls ONLY b@example.com without altering enabledAccounts or activeAccount
   const inspected = await ctrl.inspectAccount('b@example.com')
@@ -661,30 +685,38 @@ test('handles empty account list, pool status failures, and degrades sessions/de
   ctrl.dispose()
 })
 
-test('computeEgressConflicts detects shared egressId, shared host:port, shared expectedIp, and missing egress', () => {
-  const conflicts = computeEgressConflicts(
-    [
-      { account: 'a@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: true },
-      { account: 'same-id@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
-      { account: 'same-ep@example.com', egressId: 'eg-ep', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
-      { account: 'same-ip@example.com', egressId: 'eg-ip', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
-      { account: 'none@example.com', egressId: null, deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
-      { account: 'clean@example.com', egressId: 'eg-clean', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false }
-    ],
-    null,
-    [
-      { egressId: 'eg-a', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
-      { egressId: 'eg-ep', type: 'http-connect', host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.9', label: 'EP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
-      { egressId: 'eg-ip', type: 'http-connect', host: '198.51.100.9', port: 8009, expectedIp: '203.0.113.1', label: 'IP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
-      { egressId: 'eg-clean', type: 'http-connect', host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'C', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
-    ],
-    ['a@example.com']
-  )
-  assert.match(conflicts['same-id@example.com']?.[0] ?? '', /共用出口 eg-a/)
-  assert.match(conflicts['same-ep@example.com']?.[0] ?? '', /共用代理地址 198\.51\.100\.1:8001/)
-  assert.match(conflicts['same-ip@example.com']?.[0] ?? '', /共用出口 IP 203\.0\.113\.1/)
-  assert.match(conflicts['none@example.com']?.[0] ?? '', /未绑定独立出口/)
-  assert.equal(conflicts['clean@example.com'], undefined)
+test('computeEgressConflicts allows shared egress by default (blocking only missing/invalid egress) and enforces sharing conflicts only when requireIndependentEgress=true', () => {
+  const sampleAccounts = [
+    { account: 'a@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: true },
+    { account: 'same-id@example.com', egressId: 'eg-a', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+    { account: 'same-ep@example.com', egressId: 'eg-ep', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+    { account: 'same-ip@example.com', egressId: 'eg-ip', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+    { account: 'none@example.com', egressId: null, deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false },
+    { account: 'clean@example.com', egressId: 'eg-clean', deviceId: null, hasRefreshToken: true, tosAccepted: true, expiresAtMs: null, active: false }
+  ]
+  const sampleEgresses = [
+    { egressId: 'eg-a', type: 'http-connect' as const, host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.1', label: 'A', country: 'US', region: 'US', tz: 'UTC', isDefault: true },
+    { egressId: 'eg-ep', type: 'http-connect' as const, host: '198.51.100.1', port: 8001, expectedIp: '203.0.113.9', label: 'EP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
+    { egressId: 'eg-ip', type: 'http-connect' as const, host: '198.51.100.9', port: 8009, expectedIp: '203.0.113.1', label: 'IP', country: 'US', region: 'US', tz: 'UTC', isDefault: false },
+    { egressId: 'eg-clean', type: 'http-connect' as const, host: '198.51.100.2', port: 8002, expectedIp: '203.0.113.2', label: 'C', country: 'JP', region: 'JP', tz: 'UTC', isDefault: false }
+  ]
+
+  // Default (requireIndependentEgress=false): shared egresses have ZERO conflicts; missing egress still blocked
+  const defaultConflicts = computeEgressConflicts(sampleAccounts, null, sampleEgresses, ['a@example.com'], false)
+  assert.equal(defaultConflicts['same-id@example.com'], undefined)
+  assert.equal(defaultConflicts['same-ep@example.com'], undefined)
+  assert.equal(defaultConflicts['same-ip@example.com'], undefined)
+  assert.equal(defaultConflicts['clean@example.com'], undefined)
+  assert.match(defaultConflicts['none@example.com']?.[0] ?? '', /未绑定有效出口/)
+
+  // Strict (requireIndependentEgress=true): detects shared egressId / endpoint / expectedIp
+  const strictConflicts = computeEgressConflicts(sampleAccounts, null, sampleEgresses, ['a@example.com'], true)
+  assert.match(strictConflicts['same-id@example.com']?.[0] ?? '', /共用出口 eg-a/)
+  assert.match(strictConflicts['same-ep@example.com']?.[0] ?? '', /共用代理地址 198\.51\.100\.1:8001/)
+  assert.match(strictConflicts['same-ip@example.com']?.[0] ?? '', /共用出口 IP 203\.0\.113\.1/)
+  assert.match(strictConflicts['none@example.com']?.[0] ?? '', /未绑定有效出口/)
+  assert.equal(strictConflicts['clean@example.com'], undefined)
+
   const sampleBearer = `Bearer abc.def ${['ya29', 'fake_tok'].join('.')}`
   assert.equal(sanitizeText(sampleBearer), 'Bearer [REDACTED] [REDACTED_TOKEN]')
 })

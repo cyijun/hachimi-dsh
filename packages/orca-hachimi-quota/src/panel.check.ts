@@ -161,8 +161,18 @@ export default defineCheck({
         pool: {
           mode: 'pool',
           defaultMaxConcurrent: 14,
+          requireIndependentEgress: false,
           enabledAccounts: ['alpha@example.com', 'beta@example.com'],
           configuredEgresses: SAMPLE_EGRESSES,
+          sharedEgressGroups: [
+            {
+              reason: 'shared_egress_id',
+              key: 'us-agy',
+              accounts: ['alpha@example.com', 'beta@example.com'],
+              detail: 'alpha@example.com、beta@example.com 共用出口 us-agy'
+            }
+          ],
+          sharedEgressNotice: 'alpha@example.com、beta@example.com 共用出口 us-agy',
           totalActiveLeases: 3,
           totalCapacity: 28,
           enabledCount: 2,
@@ -191,9 +201,9 @@ export default defineCheck({
               enabled: true,
               eligible: true,
               ineligibleReasons: [],
-              egressId: 'jp-8765',
-              endpoint: '198.51.100.11:8002',
-              expectedIp: '203.0.113.11',
+              egressId: 'us-agy',
+              endpoint: '198.51.100.10:8001',
+              expectedIp: '203.0.113.10',
               independentEgressOk: true,
               independentEgressReason: null,
               activeLeases: 0,

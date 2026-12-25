@@ -42,11 +42,21 @@ export interface AccountPoolInfo {
   cooldownReason: string | null
 }
 
+export interface SharedEgressGroup {
+  reason: 'shared_egress_id' | 'shared_endpoint' | 'shared_expected_ip'
+  key: string
+  accounts: string[]
+  detail: string
+}
+
 export interface PoolStatusSnapshot {
   mode: PoolMode
   defaultMaxConcurrent: number
+  requireIndependentEgress: boolean
   enabledAccounts: string[] | null
   configuredEgresses: ConfiguredEgressInfo[]
+  sharedEgressGroups: SharedEgressGroup[]
+  sharedEgressNotice: string | null
   totalActiveLeases: number
   totalCapacity: number
   enabledCount: number
@@ -130,10 +140,13 @@ export interface QuotaState {
   selectedAccount: string | null
   activeAccount: string | null
   selectionMode: SelectionMode
+  requireIndependentEgress: boolean
   enabledAccounts: string[]
   configuredEgresses: ConfiguredEgressInfo[]
-  /** Conflict or missing-egress reasons keyed by account email against currently checked pool accounts. */
+  /** Blocking egress errors keyed by account email (missing guard.json egress, or shared egress only when requireIndependentEgress is true). */
   egressConflicts: Record<string, string[]>
+  /** Non-blocking informational notice when enabled pool accounts share an egress. */
+  sharedEgressNotice: string | null
   cordisHardcodeWarning: CordisHardcodeWarning | null
   loginFlow: LoginFlowState
   accounts: GemAccountInfo[]

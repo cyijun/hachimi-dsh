@@ -205,4 +205,5 @@ export {
   type SafeEgressSummary,
   type ScanLeasesOptions,
   type SelectPoolAccountOptions,
+  type SharedEgressGroup,
 } from './gem/gem-pool.ts';

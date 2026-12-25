@@ -282,19 +282,44 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
     }
   });
 
-  it('strictly enforces independent egress (missing egressId, missing guard exit, shared egressId, shared host:port, shared expectedIp)', () => {
+  it('allows shared egress by default (with non-blocking notice + fail-closed guard.json check) and strictly enforces independent egress only when requireIndependentEgress=true', () => {
     const root = mkdtempSync(join(tmpdir(), 'gem-pool-egress-'));
     try {
       writeGuard(root, makeStandardGuard());
 
-      // Case 1: two accounts sharing the exact same egressId
+      // Default mode (requireIndependentEgress=false): two accounts sharing eg-a are BOTH eligible!
       writeTestAuth(root, 'a@example.com', 'eg-a');
       writeTestAuth(root, 'b@example.com', 'eg-a');
+      const stDefault = evaluatePoolStatus(root);
+      assert.equal(stDefault.requireIndependentEgress, false);
+      assert.equal(stDefault.eligibleCount, 2);
+      assert.equal(stDefault.totalCapacity, 28);
+      assert.equal(stDefault.accounts.find((x) => x.account === 'a@example.com')?.eligible, true);
+      assert.equal(stDefault.accounts.find((x) => x.account === 'b@example.com')?.eligible, true);
+      assert.equal(stDefault.warnings.length, 0);
+      assert.equal(stDefault.sharedEgressGroups.length, 1);
+      assert.equal(stDefault.sharedEgressGroups[0].reason, 'shared_egress_id');
+      assert.match(stDefault.sharedEgressNotice || '', /eg-a/);
+      assert.equal(enablePoolMode(root, { accounts: ['a@example.com', 'b@example.com'] }).ok, true);
+
+      // Fail-closed: missing egressId & unknown egressId in guard.json are ALWAYS rejected even when requireIndependentEgress=false
+      writeTestAuth(root, 'noegress@example.com', null);
+      writeTestAuth(root, 'unknown@example.com', 'eg-nonexistent');
+      assert.equal(validatePoolSelection(root, ['a@example.com', 'noegress@example.com']).ok, false);
+      assert.equal(validatePoolSelection(root, ['a@example.com', 'unknown@example.com']).ok, false);
+
+      // Clean up temporary accounts before testing strict mode (requireIndependentEgress=true)
+      writePoolConfig(root, { mode: 'single', requireIndependentEgress: true, enabledAccounts: null, accounts: {} });
+      rmSync(join(root, 'private', 'gem-homes', 'noegress@example.com'), { recursive: true, force: true });
+      rmSync(join(root, 'private', 'gem-homes', 'unknown@example.com'), { recursive: true, force: true });
+
+      // Case 1 (strict): two accounts sharing the exact same egressId
       const st1 = evaluatePoolStatus(root);
+      assert.equal(st1.requireIndependentEgress, true);
       assert.equal(st1.eligibleCount, 0);
       assert.equal(st1.accounts.find((x) => x.account === 'a@example.com')?.eligible, false);
       assert.match(st1.accounts.find((x) => x.account === 'a@example.com')?.independentEgress.reason || '', /shared egressId/);
-      assert.equal(enablePoolMode(root).ok, false, 'must refuse enabling pool when zero accounts have independent egress');
+      assert.equal(enablePoolMode(root).ok, false, 'must refuse enabling pool when zero accounts have independent egress under strict mode');
 
       // Disabling b makes a eligible
       const disB = setPoolAccountConfig(root, 'b@example.com', { enabled: false });
@@ -302,12 +327,12 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       assert.equal(disB.status.eligibleCount, 1);
       assert.equal(disB.status.accounts.find((x) => x.account === 'a@example.com')?.eligible, true);
 
-      // Trying to re-enable b while sharing egressId with a MUST be rejected
+      // Trying to re-enable b while sharing egressId with a MUST be rejected under strict mode
       const reEnableB = setPoolAccountConfig(root, 'b@example.com', { enabled: true });
       assert.equal(reEnableB.ok, false);
       assert.match(reEnableB.error || '', /shared egressId/);
 
-      // Case 2: distinct egressIds with SAME proxy host:port
+      // Case 2 (strict): distinct egressIds with SAME proxy host:port
       writeTestAuth(root, 'c@example.com', 'eg-c-same-endpoint');
       const st2 = evaluatePoolStatus(root);
       const acctA = st2.accounts.find((x) => x.account === 'a@example.com');
@@ -458,20 +483,28 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       writeTestAuth(root, 'dup@example.com', 'eg-a');
       writeActiveAccount(root, 'a@example.com');
 
-      // Status JSON shows dup & a conflicting, b eligible
+      // Status JSON by default (requireIndependentEgress=false) allows all 3 (with non-blocking sharedEgressNotice)
       const st0 = await run(['pool', 'status', '--json']);
       assert.equal(st0.code, 0);
       const parsed0 = JSON.parse(st0.out);
       assert.equal(parsed0.mode, 'single');
+      assert.equal(parsed0.requireIndependentEgress, false);
       assert.equal(parsed0.defaultMaxConcurrent, 14);
-      assert.equal(parsed0.eligibleCount, 1);
+      assert.equal(parsed0.eligibleCount, 3);
+      assert.equal(parsed0.sharedEgressGroups.length, 1);
+
+      // Explicitly enable strict independent egress mode -> now dup & a conflict, only b is eligible
+      const strictOn = await run(['pool', 'set', '--require-independent-egress', 'true', '--json']);
+      assert.equal(strictOn.code, 0);
+      assert.equal(JSON.parse(strictOn.out).status.requireIndependentEgress, true);
+      assert.equal(JSON.parse(strictOn.out).status.eligibleCount, 1);
 
       // Disable dup@example.com -> now a and b are both eligible
       const disDup = await run(['pool', 'set', 'dup@example.com', '--enabled', 'false', '--json']);
       assert.equal(disDup.code, 0);
       assert.equal(JSON.parse(disDup.out).status.eligibleCount, 2);
 
-      // Attempting to re-enable dup fails with clear conflict error
+      // Attempting to re-enable dup fails with clear conflict error under strict mode
       const badEnableDup = await run(['pool', 'set', 'dup@example.com', '--enabled', 'true']);
       assert.equal(badEnableDup.code, 1);
       assert.match(badEnableDup.err, /shared egressId/i);
@@ -590,20 +623,42 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       assert.equal(vMissing.ok, false);
       assert.equal(vMissing.invalidAccounts[0]?.account, 'ghost@example.com');
 
-      // Shared egressId rejected with structured conflict
-      const vSameId = validatePoolSelection(root, ['a@example.com', 'dup-id@example.com']);
+      // By default (requireIndependentEgress=false), shared egressId / endpoint / expectedIp are ALLOWED with non-blocking sharedEgressGroups
+      const vDefaultSharedId = validatePoolSelection(root, ['a@example.com', 'dup-id@example.com']);
+      assert.equal(vDefaultSharedId.ok, true);
+      assert.equal(vDefaultSharedId.conflicts.length, 0);
+      assert.equal(vDefaultSharedId.sharedEgressGroups.length, 1);
+      assert.equal(vDefaultSharedId.sharedEgressGroups[0].reason, 'shared_egress_id');
+
+      const vDefaultSharedEp = validatePoolSelection(root, ['a@example.com', 'dup-ep@example.com']);
+      assert.equal(vDefaultSharedEp.ok, true);
+      assert.equal(vDefaultSharedEp.sharedEgressGroups[0].reason, 'shared_endpoint');
+
+      const vDefaultSharedIp = validatePoolSelection(root, ['b@example.com', 'dup-ip@example.com']);
+      assert.equal(vDefaultSharedIp.ok, true);
+      assert.equal(vDefaultSharedIp.sharedEgressGroups[0].reason, 'shared_expected_ip');
+
+      // Enabling pool via CLI with shared-egress accounts succeeds by default and schedules both!
+      const sharedEn = await run(['pool', 'enable', '--accounts', 'a@example.com,dup-id@example.com', '--json']);
+      assert.equal(sharedEn.code, 0);
+      const sharedEnJson = JSON.parse(sharedEn.out);
+      assert.equal(sharedEnJson.ok, true);
+      assert.equal(sharedEnJson.status.eligibleCount, 2);
+      assert.equal(sharedEnJson.status.totalCapacity, 28);
+      assert.match(sharedEnJson.status.sharedEgressNotice || '', /eg-a/);
+
+      // Under explicit requireIndependentEgress=true, shared egressId / endpoint / expectedIp are strictly rejected
+      const vSameId = validatePoolSelection(root, ['a@example.com', 'dup-id@example.com'], { requireIndependentEgress: true });
       assert.equal(vSameId.ok, false);
       assert.equal(vSameId.conflicts.length, 1);
       assert.equal(vSameId.conflicts[0].reason, 'shared_egress_id');
       assert.deepEqual(vSameId.conflicts[0].accounts, ['a@example.com', 'dup-id@example.com']);
 
-      // Shared proxy host:port rejected with structured conflict
-      const vSameEp = validatePoolSelection(root, ['a@example.com', 'dup-ep@example.com']);
+      const vSameEp = validatePoolSelection(root, ['a@example.com', 'dup-ep@example.com'], { requireIndependentEgress: true });
       assert.equal(vSameEp.ok, false);
       assert.equal(vSameEp.conflicts[0].reason, 'shared_endpoint');
 
-      // Shared expectedIp rejected with structured conflict
-      const vSameIp = validatePoolSelection(root, ['b@example.com', 'dup-ip@example.com']);
+      const vSameIp = validatePoolSelection(root, ['b@example.com', 'dup-ip@example.com'], { requireIndependentEgress: true });
       assert.equal(vSameIp.ok, false);
       assert.equal(vSameIp.conflicts[0].reason, 'shared_expected_ip');
 
@@ -619,8 +674,16 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       assert.equal(enJson.status.accounts.find((x) => x.account === 'c@example.com')?.enabled, false);
       assert.equal(enJson.status.accounts.find((x) => x.account === 'c@example.com')?.eligible, false);
 
-      // Attempting to overwrite with a conflicting selection via CLI MUST fail non-zero and preserve [a, b]
-      const badSet = await run(['pool', 'set', '--accounts', 'a@example.com,dup-id@example.com', '--json']);
+      // Attempting to overwrite with a conflicting selection when --require-independent-egress true MUST fail non-zero and preserve [a, b]
+      const badSet = await run([
+        'pool',
+        'set',
+        '--accounts',
+        'a@example.com,dup-id@example.com',
+        '--require-independent-egress',
+        'true',
+        '--json',
+      ]);
       assert.equal(badSet.code, 1);
       const badJson = JSON.parse(badSet.out);
       assert.equal(badJson.ok, false);

@@ -35,8 +35,16 @@ export interface AccountPoolConfig {
   version: number;
   mode: PoolMode;
   defaultMaxConcurrent: number;
+  requireIndependentEgress?: boolean;
   enabledAccounts?: string[] | null;
   accounts: Record<string, PoolAccountConfig>;
+}
+
+export interface SharedEgressGroup {
+  reason: 'shared_egress_id' | 'shared_endpoint' | 'shared_expected_ip';
+  key: string;
+  accounts: string[];
+  detail: string;
 }
 
 export interface SafeEgressSummary {
@@ -62,8 +70,11 @@ export interface PoolEgressConflict {
 export interface PoolSelectionValidation {
   ok: boolean;
   accounts: string[];
+  requireIndependentEgress: boolean;
   errors: string[];
   conflicts: PoolEgressConflict[];
+  sharedEgressGroups: SharedEgressGroup[];
+  sharedEgressNotice: string | null;
   invalidAccounts: Array<{ account: string; reason: string }>;
 }
 
@@ -135,9 +146,12 @@ export interface PoolAccountStatus {
 export interface PoolStatusSnapshot {
   mode: PoolMode;
   defaultMaxConcurrent: number;
+  requireIndependentEgress: boolean;
   activeAccount: string | null;
   enabledAccounts: string[] | null;
   configuredEgresses: SafeEgressSummary[];
+  sharedEgressGroups: SharedEgressGroup[];
+  sharedEgressNotice: string | null;
   totalActiveLeases: number;
   totalCapacity: number;
   enabledCount: number;
@@ -320,6 +334,7 @@ export function readPoolConfig(root: string): AccountPoolConfig {
     version: POOL_CONFIG_VERSION,
     mode: 'single',
     defaultMaxConcurrent: POOL_DEFAULT_MAX_CONCURRENT,
+    requireIndependentEgress: false,
     enabledAccounts: null,
     accounts: {},
   };
@@ -330,6 +345,7 @@ export function readPoolConfig(root: string): AccountPoolConfig {
     if (!parsed || typeof parsed !== 'object') return fallback;
     const mode: PoolMode = parsed.mode === 'pool' ? 'pool' : 'single';
     const defaultMaxConcurrent = clampMaxConcurrent(parsed.defaultMaxConcurrent, POOL_DEFAULT_MAX_CONCURRENT);
+    const requireIndependentEgress = parsed.requireIndependentEgress === true;
     const enabledAccounts: string[] | null = Array.isArray(parsed.enabledAccounts)
       ? normalizeEnabledAccountsList(parsed.enabledAccounts.filter((x): x is string => typeof x === 'string'))
       : null;
@@ -352,6 +368,7 @@ export function readPoolConfig(root: string): AccountPoolConfig {
       version: POOL_CONFIG_VERSION,
       mode,
       defaultMaxConcurrent,
+      requireIndependentEgress,
       enabledAccounts,
       accounts,
     };
@@ -362,6 +379,10 @@ export function readPoolConfig(root: string): AccountPoolConfig {
 
 export function writePoolConfig(root: string, patch: Partial<AccountPoolConfig>): AccountPoolConfig {
   const prev = readPoolConfig(root);
+  const nextRequireIndependent =
+    patch.requireIndependentEgress !== undefined
+      ? Boolean(patch.requireIndependentEgress)
+      : Boolean(prev.requireIndependentEgress);
   const nextEnabledAccounts: string[] | null =
     patch.enabledAccounts === undefined
       ? (prev.enabledAccounts ?? null)
@@ -375,6 +396,7 @@ export function writePoolConfig(root: string, patch: Partial<AccountPoolConfig>)
       patch.defaultMaxConcurrent !== undefined
         ? clampMaxConcurrent(patch.defaultMaxConcurrent, prev.defaultMaxConcurrent)
         : prev.defaultMaxConcurrent,
+    requireIndependentEgress: nextRequireIndependent,
     enabledAccounts: nextEnabledAccounts,
     accounts: patch.accounts !== undefined ? { ...patch.accounts } : { ...prev.accounts },
   };
@@ -865,15 +887,95 @@ export function listConfiguredEgresses(root: string): SafeEgressSummary[] {
   return out;
 }
 
+function buildSharedEgressGroups(
+  entries: Array<{ account: string; egress: EgressResolution }>,
+): { groups: SharedEgressGroup[]; notice: string | null } {
+  const byEgressId = new Map<string, string[]>();
+  const byEndpoint = new Map<string, string[]>();
+  const byExpectedIp = new Map<string, string[]>();
+
+  for (const item of entries) {
+    if (item.egress.egressId) {
+      const list = byEgressId.get(item.egress.egressId) ?? [];
+      list.push(item.account);
+      byEgressId.set(item.egress.egressId, list);
+    }
+    if (item.egress.endpoint) {
+      const list = byEndpoint.get(item.egress.endpoint) ?? [];
+      list.push(item.account);
+      byEndpoint.set(item.egress.endpoint, list);
+    }
+    if (item.egress.expectedIp) {
+      const list = byExpectedIp.get(item.egress.expectedIp) ?? [];
+      list.push(item.account);
+      byExpectedIp.set(item.egress.expectedIp, list);
+    }
+  }
+
+  const groups: SharedEgressGroup[] = [];
+  const coveredAccountSets = new Set<string>();
+
+  for (const [key, list] of byEgressId.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => a.localeCompare(b));
+    coveredAccountSets.add(sorted.join('|'));
+    groups.push({
+      reason: 'shared_egress_id',
+      key,
+      accounts: sorted,
+      detail: `${sorted.join('、')} 共用出口 ${key}`,
+    });
+  }
+
+  for (const [key, list] of byEndpoint.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => a.localeCompare(b));
+    const sig = sorted.join('|');
+    if (coveredAccountSets.has(sig)) continue;
+    coveredAccountSets.add(sig);
+    groups.push({
+      reason: 'shared_endpoint',
+      key,
+      accounts: sorted,
+      detail: `${sorted.join('、')} 共用代理地址 ${key}`,
+    });
+  }
+
+  for (const [key, list] of byExpectedIp.entries()) {
+    if (list.length < 2) continue;
+    const sorted = [...list].sort((a, b) => a.localeCompare(b));
+    const sig = sorted.join('|');
+    if (coveredAccountSets.has(sig)) continue;
+    coveredAccountSets.add(sig);
+    groups.push({
+      reason: 'shared_expected_ip',
+      key,
+      accounts: sorted,
+      detail: `${sorted.join('、')} 共用出口 IP ${key}`,
+    });
+  }
+
+  const notice = groups.length > 0 ? groups.map((g) => g.detail).join('；') : null;
+  return { groups, notice };
+}
+
 /**
- * Strictly validate a proposed multi-account pool selection before saving.
- * Checks:
+ * Validate a proposed multi-account pool selection before saving.
+ * Always enforces fail-closed per-account checks:
  *  - non-empty selection (>= 1 account)
  *  - every selected account has valid auth.json
- *  - every selected account binds an explicit, valid egress in guard.json
- *  - no two selected accounts share egressId, proxy host:port, or expectedIp
+ *  - every selected account binds an explicit, valid egress in guard.json (no bare/direct relay)
+ * Only blocks shared egressId / proxy host:port / expectedIp when `requireIndependentEgress === true`.
  */
-export function validatePoolSelection(root: string, rawAccounts: Iterable<string>): PoolSelectionValidation {
+export function validatePoolSelection(
+  root: string,
+  rawAccounts: Iterable<string>,
+  opts: { requireIndependentEgress?: boolean } = {},
+): PoolSelectionValidation {
+  const requireIndependentEgress =
+    opts.requireIndependentEgress !== undefined
+      ? Boolean(opts.requireIndependentEgress)
+      : Boolean(readPoolConfig(root).requireIndependentEgress);
   const authAccounts = listGemAccounts(root);
   const authByAccount = new Map<string, GemAccountSummary>();
   for (const a of authAccounts) {
@@ -887,7 +989,16 @@ export function validatePoolSelection(root: string, rawAccounts: Iterable<string
 
   if (accounts.length === 0) {
     errors.push('At least 1 account must be selected for concurrency pool (empty list is not allowed)');
-    return { ok: false, accounts, errors, conflicts, invalidAccounts };
+    return {
+      ok: false,
+      accounts,
+      requireIndependentEgress,
+      errors,
+      conflicts,
+      sharedEgressGroups: [],
+      sharedEgressNotice: null,
+      invalidAccounts,
+    };
   }
 
   const resolved: Array<{ account: string; egress: EgressResolution }> = [];
@@ -908,22 +1019,26 @@ export function validatePoolSelection(root: string, rawAccounts: Iterable<string
     resolved.push({ account, egress });
   }
 
-  for (let i = 0; i < resolved.length; i++) {
-    for (let j = i + 1; j < resolved.length; j++) {
-      const a = resolved[i];
-      const b = resolved[j];
-      if (a.egress.egressId && a.egress.egressId === b.egress.egressId) {
-        const detail = `shared egressId "${a.egress.egressId}" between ${a.account} and ${b.account}`;
-        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_egress_id', detail });
-        errors.push(detail);
-      } else if (a.egress.endpoint && a.egress.endpoint === b.egress.endpoint) {
-        const detail = `shared proxy endpoint ${a.egress.endpoint} between ${a.account} and ${b.account}`;
-        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_endpoint', detail });
-        errors.push(detail);
-      } else if (a.egress.expectedIp && a.egress.expectedIp === b.egress.expectedIp) {
-        const detail = `shared expectedIp ${a.egress.expectedIp} between ${a.account} and ${b.account}`;
-        conflicts.push({ accounts: [a.account, b.account], reason: 'shared_expected_ip', detail });
-        errors.push(detail);
+  const { groups: sharedEgressGroups, notice: sharedEgressNotice } = buildSharedEgressGroups(resolved);
+
+  if (requireIndependentEgress) {
+    for (let i = 0; i < resolved.length; i++) {
+      for (let j = i + 1; j < resolved.length; j++) {
+        const a = resolved[i];
+        const b = resolved[j];
+        if (a.egress.egressId && a.egress.egressId === b.egress.egressId) {
+          const detail = `shared egressId "${a.egress.egressId}" between ${a.account} and ${b.account}`;
+          conflicts.push({ accounts: [a.account, b.account], reason: 'shared_egress_id', detail });
+          errors.push(detail);
+        } else if (a.egress.endpoint && a.egress.endpoint === b.egress.endpoint) {
+          const detail = `shared proxy endpoint ${a.egress.endpoint} between ${a.account} and ${b.account}`;
+          conflicts.push({ accounts: [a.account, b.account], reason: 'shared_endpoint', detail });
+          errors.push(detail);
+        } else if (a.egress.expectedIp && a.egress.expectedIp === b.egress.expectedIp) {
+          const detail = `shared expectedIp ${a.egress.expectedIp} between ${a.account} and ${b.account}`;
+          conflicts.push({ accounts: [a.account, b.account], reason: 'shared_expected_ip', detail });
+          errors.push(detail);
+        }
       }
     }
   }
@@ -931,8 +1046,11 @@ export function validatePoolSelection(root: string, rawAccounts: Iterable<string
   return {
     ok: errors.length === 0 && conflicts.length === 0 && invalidAccounts.length === 0,
     accounts,
+    requireIndependentEgress,
     errors,
     conflicts,
+    sharedEgressGroups,
+    sharedEgressNotice,
     invalidAccounts,
   };
 }
@@ -994,13 +1112,17 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
     return { account: email, auth, enabled, maxConcurrent, egress };
   });
 
-  // Second pass: detect shared egressId / proxy host:port / expectedIp conflicts among ENABLED accounts
+  const requireIndependentEgress = Boolean(config.requireIndependentEgress === true);
+
+  // Second pass: detect shared egressId / proxy host:port / expectedIp among ENABLED accounts
   const byEgressId = new Map<string, string[]>();
   const byEndpoint = new Map<string, string[]>();
   const byExpectedIp = new Map<string, string[]>();
+  const enabledValidEntries: Array<{ account: string; egress: EgressResolution }> = [];
 
   for (const d of drafts) {
     if (!d.enabled || !d.auth || d.egress.individualError) continue;
+    enabledValidEntries.push({ account: d.account, egress: d.egress });
     if (d.egress.egressId) {
       const list = byEgressId.get(d.egress.egressId) ?? [];
       list.push(d.account);
@@ -1017,6 +1139,8 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
       byExpectedIp.set(d.egress.expectedIp, list);
     }
   }
+
+  const { groups: sharedEgressGroups, notice: sharedEgressNotice } = buildSharedEgressGroups(enabledValidEntries);
 
   const warnings: string[] = [];
   const accounts: PoolAccountStatus[] = [];
@@ -1036,7 +1160,7 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
 
     if (d.enabled) {
       enabledCount++;
-      if (d.auth && !d.egress.individualError) {
+      if (requireIndependentEgress && d.auth && !d.egress.individualError) {
         const sameId = (d.egress.egressId ? byEgressId.get(d.egress.egressId) : null) ?? [];
         const otherSameId = sameId.filter((e) => e !== d.account);
         if (otherSameId.length > 0) {
@@ -1105,9 +1229,12 @@ export function evaluatePoolStatus(root: string, opts: EvaluatePoolOptions = {})
   return {
     mode: config.mode,
     defaultMaxConcurrent: config.defaultMaxConcurrent,
+    requireIndependentEgress,
     activeAccount,
     enabledAccounts: normalizedWhitelist,
     configuredEgresses,
+    sharedEgressGroups,
+    sharedEgressNotice,
     totalActiveLeases: leaseScan.total,
     totalCapacity,
     enabledCount,
@@ -1173,13 +1300,19 @@ export function savePoolConfig(
   const current = readPoolConfig(root);
   const nextMode: PoolMode =
     patch.mode === 'pool' ? 'pool' : patch.mode === 'single' ? 'single' : current.mode;
+  const nextRequireIndependent =
+    patch.requireIndependentEgress !== undefined
+      ? Boolean(patch.requireIndependentEgress)
+      : Boolean(current.requireIndependentEgress);
 
   let nextEnabledAccounts: string[] | null =
     patch.enabledAccounts === undefined ? (current.enabledAccounts ?? null) : patch.enabledAccounts;
   let validation: PoolSelectionValidation | undefined;
 
   if (Array.isArray(nextEnabledAccounts)) {
-    validation = validatePoolSelection(root, nextEnabledAccounts);
+    validation = validatePoolSelection(root, nextEnabledAccounts, {
+      requireIndependentEgress: nextRequireIndependent,
+    });
     if (!validation.ok) {
       return {
         ok: false,
@@ -1218,19 +1351,21 @@ export function savePoolConfig(
       patch.defaultMaxConcurrent !== undefined
         ? clampMaxConcurrent(patch.defaultMaxConcurrent, current.defaultMaxConcurrent)
         : current.defaultMaxConcurrent,
+    requireIndependentEgress: nextRequireIndependent,
     enabledAccounts: nextEnabledAccounts,
     accounts: nextAccounts,
   };
 
   const preview = evaluatePoolStatus(root, { ...opts, configOverride: candidateConfig });
   if (nextMode === 'pool' && preview.eligibleCount === 0) {
+    const requirementLabel = nextRequireIndependent ? 'independent egress' : 'valid guard.json egress';
     const detail =
       preview.warnings.length > 0
         ? preview.warnings.join('; ')
-        : 'no authenticated accounts with independent egress configured in guard.json';
+        : `no authenticated accounts with ${requirementLabel} configured in guard.json`;
     return {
       ok: false,
-      error: `Cannot enable pool mode: zero eligible accounts satisfy independent egress requirement (${detail})`,
+      error: `Cannot enable pool mode: zero eligible accounts satisfy ${requirementLabel} requirement (${detail})`,
       warnings: preview.warnings,
       ...(validation ? { validation, conflicts: validation.conflicts } : {}),
       status: evaluatePoolStatus(root, opts),
@@ -1250,13 +1385,16 @@ export function savePoolConfig(
 export function setPoolEnabledAccounts(
   root: string,
   accounts: string[] | null,
-  opts: { mode?: PoolMode } & ScanLeasesOptions = {},
+  opts: { mode?: PoolMode; requireIndependentEgress?: boolean } & ScanLeasesOptions = {},
 ): PoolMutationResult {
   return savePoolConfig(
     root,
     {
       enabledAccounts: accounts,
       ...(opts.mode ? { mode: opts.mode } : {}),
+      ...(opts.requireIndependentEgress !== undefined
+        ? { requireIndependentEgress: opts.requireIndependentEgress }
+        : {}),
     },
     opts,
   );
@@ -1264,13 +1402,16 @@ export function setPoolEnabledAccounts(
 
 export function enablePoolMode(
   root: string,
-  opts: ScanLeasesOptions & { accounts?: string[] | null } = {},
+  opts: ScanLeasesOptions & { accounts?: string[] | null; requireIndependentEgress?: boolean } = {},
 ): PoolMutationResult {
   return savePoolConfig(
     root,
     {
       mode: 'pool',
       ...(opts.accounts !== undefined ? { enabledAccounts: opts.accounts } : {}),
+      ...(opts.requireIndependentEgress !== undefined
+        ? { requireIndependentEgress: opts.requireIndependentEgress }
+        : {}),
     },
     opts,
   );
