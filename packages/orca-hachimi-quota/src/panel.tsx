@@ -33,6 +33,8 @@ import {
 } from 'orca'
 import type {
   AccountPoolInfo,
+  AccountQuotaSnapshot,
+  AccountQuotaSummary,
   CloudActivitySnapshot,
   ConfiguredEgressInfo,
   LoginFlowStatus,
@@ -80,13 +82,6 @@ function windowTone(win: QuotaWindow | null): 'neutral' | 'warning' | 'danger' {
   if (win.usedPercent >= 100) return 'danger'
   if (win.usedPercent >= 85) return 'warning'
   return 'neutral'
-}
-
-function remainingTone(remPercent: number | null): 'neutral' | 'success' | 'warning' | 'danger' {
-  if (remPercent === null || !Number.isFinite(remPercent)) return 'neutral'
-  if (remPercent <= 0) return 'danger'
-  if (remPercent <= 15) return 'warning'
-  return 'success'
 }
 
 function concurrencyTone(activeLeases: number, maxConcurrent: number): 'neutral' | 'warning' | 'danger' {
@@ -320,6 +315,136 @@ async function handleCancelLogin(): Promise<void> {
   await applyRequest(plugin.request('login.cancel'))
 }
 
+function resolveWindowFromSummary(
+  summary: AccountQuotaSummary | null,
+  cached: AccountQuotaSnapshot | null,
+  kind: 'fiveHour' | 'sevenDay'
+): QuotaWindow | null {
+  if (summary?.[kind]) return summary[kind]
+  if (cached?.ok && cached[kind]) return cached[kind]
+  const used =
+    kind === 'fiveHour'
+      ? summary?.fiveHourUsedPercent ??
+        (summary?.fiveHourRemainingPercent !== null && summary?.fiveHourRemainingPercent !== undefined
+          ? Math.round(Math.max(0, 100 - summary.fiveHourRemainingPercent) * 10) / 10
+          : null)
+      : summary?.sevenDayUsedPercent ??
+        (summary?.sevenDayRemainingPercent !== null && summary?.sevenDayRemainingPercent !== undefined
+          ? Math.round(Math.max(0, 100 - summary.sevenDayRemainingPercent) * 10) / 10
+          : null)
+  if (used === null) return null
+  return {
+    usedPercent: used,
+    utilization: used / 100,
+    resetsAtMs: kind === 'fiveHour' ? summary?.fiveHourResetsAtMs ?? null : summary?.sevenDayResetsAtMs ?? null,
+    remaining: null,
+    total: null
+  }
+}
+
+function PoolAccountQuotaCard(props: {
+  account: string
+  egressId: string | null
+  poolInfo: AccountPoolInfo | null
+  defaultMaxConcurrent: number
+  requireIndependentEgress: boolean
+  summary: AccountQuotaSummary | null
+  cached: AccountQuotaSnapshot | null
+  isInspected: boolean
+  disabledInspect: boolean
+  onInspect: () => void
+}) {
+  const {
+    account,
+    egressId,
+    poolInfo,
+    defaultMaxConcurrent,
+    requireIndependentEgress,
+    summary,
+    cached,
+    isInspected,
+    disabledInspect,
+    onInspect
+  } = props
+
+  const isLoading = summary?.status === 'loading'
+  const isError = summary?.status === 'error'
+  const fiveHour = resolveWindowFromSummary(summary, cached, 'fiveHour')
+  const sevenDay = resolveWindowFromSummary(summary, cached, 'sevenDay')
+  const hasQuota = Boolean(fiveHour || sevenDay)
+  const resolvedEgressId = summary?.egressId ?? cached?.egressId ?? poolInfo?.egressId ?? egressId
+  const exitIp = summary?.exitIp ?? cached?.exitIp ?? poolInfo?.expectedIp ?? null
+  const tierName = summary?.tierName ?? (cached?.ok ? cached.tierName : null) ?? null
+  const quotaStatus = summary?.quotaStatus ?? (cached?.ok ? cached.status : null) ?? null
+  const updatedAtMs = summary?.updatedAtMs ?? (cached?.ok ? cached.fetchedAtMs : null) ?? null
+  const activeLeases = poolInfo?.activeLeases ?? 0
+  const maxConcurrent = poolInfo?.maxConcurrent ?? defaultMaxConcurrent
+
+  return (
+    <Card
+      title={account}
+      description={isInspected ? '并发池已启用 · 当前查看跨设备会话' : '并发池已启用'}
+    >
+      <Stack gap="sm">
+        <Row justify="between" align="center" gap="xs" wrap>
+          <Row gap="xs" align="center" wrap>
+            {tierName ? <Badge tone="accent">{tierName}</Badge> : null}
+            <Badge tone={resolvedEgressId ? 'neutral' : 'danger'}>
+              {resolvedEgressId ? `${resolvedEgressId}${exitIp ? ` · ${exitIp}` : ''}` : '无出口'}
+            </Badge>
+            <Badge tone={concurrencyTone(activeLeases, maxConcurrent)}>
+              {`本机并发 ${activeLeases}/${maxConcurrent}`}
+            </Badge>
+            {poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
+              <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
+            ) : null}
+            {poolInfo && poolInfo.enabled && !poolInfo.independentEgressOk ? (
+              <Badge tone="danger">{requireIndependentEgress ? '独立出口异常' : '出口异常'}</Badge>
+            ) : null}
+            {quotaStatus ? (
+              <Badge tone={quotaStatus === 'allowed' ? 'neutral' : 'danger'}>{quotaStatus}</Badge>
+            ) : null}
+            {isLoading ? <Spinner label="更新额度中" labelHidden /> : null}
+          </Row>
+          <Button
+            size="xs"
+            variant={isInspected ? 'solid' : 'outline'}
+            tone={isInspected ? 'accent' : 'neutral'}
+            disabled={disabledInspect || isInspected}
+            onPress={onInspect}
+          >
+            {isInspected ? '当前查看会话' : '查看跨设备会话'}
+          </Button>
+        </Row>
+
+        {isError ? (
+          <Callout tone="warning" title="额度拉取失败" icon="warning">
+            <Text size="xs">{summary?.error || '查询额度失败'}</Text>
+          </Callout>
+        ) : null}
+
+        {hasQuota ? (
+          <Stack gap="md">
+            <WindowMeter title="5 小时窗口" win={fiveHour} />
+            <WindowMeter title="7 天窗口" win={sevenDay} />
+            {updatedAtMs ? (
+              <Text size="xs" muted>
+                上次采样：<RelativeTime at={updatedAtMs} />
+              </Text>
+            ) : null}
+          </Stack>
+        ) : !isError ? (
+          <Box paddingY="xs">
+            <Text size="sm" muted>
+              {isLoading ? '正在通过锁出口拉取额度…' : '暂无额度快照，点击右上角刷新。'}
+            </Text>
+          </Box>
+        ) : null}
+      </Stack>
+    </Card>
+  )
+}
+
 function WindowMeter(props: { title: string; win: QuotaWindow | null }) {
   const { title, win } = props
   if (!win) {
@@ -525,8 +650,8 @@ export default function Panel() {
         <Text size="xs" muted>
           {selectionMode === 'pool'
             ? state.requireIndependentEgress
-              ? '已为各启用账号展示余额（已开启严格独立出口校验），跨设备会话仅查当前查看账号。'
-              : '已为各启用账号展示余额（支持共用已配置出口），跨设备会话仅查当前查看账号。'
+              ? '已为下方每个已勾选账号展示完整额度卡片（严格独立出口）；跨设备会话仅查当前查看账号。'
+              : '已为下方每个已勾选账号展示完整额度卡片（支持共用出口）；跨设备会话仅查当前查看账号。'
             : '仅轮询当前选中账号；点击其他账号切换全局活跃账号并仅拉取该账号额度。'}
         </Text>
 
@@ -711,7 +836,6 @@ export default function Panel() {
         ) : (
           <Stack gap="xs">
             {state.accounts.map((item) => {
-              const isInspected = item.account === state.selectedAccount
               const isChecked = enabledSet.has(item.account)
               const poolInfo = pool ? pool.accountsByEmail[item.account] ?? null : null
               const conflictList = state.egressConflicts[item.account] ?? []
@@ -722,93 +846,40 @@ export default function Panel() {
               const hasConflict = conflictList.length > 0 || Boolean(poolIneligibleReason)
               const conflictMessage =
                 conflictList.length > 0 ? conflictList.join('；') : poolIneligibleReason || ''
-              const cached = state.cacheByAccount[item.account]
-              const quotaSummary = state.quotaByAccount[item.account] ?? null
-              const shortErr = quotaSummary?.error ? quotaSummary.error.slice(0, 48) : null
 
               return (
                 <Box
                   key={item.account}
-                  border={hasConflict ? 'danger' : isInspected ? 'accent' : true}
+                  border={hasConflict ? 'danger' : true}
                   radius="sm"
                   padding="xs"
-                  background={isInspected ? 'card' : 'none'}
                   gap="xs"
                 >
-                  <Row justify="between" align="center" gap="xs">
+                  <Row justify="between" align="center" gap="xs" wrap>
                     <Checkbox
                       label={item.account}
                       checked={isChecked}
                       disabled={Boolean(state.switchingTo) || (!isChecked && hasConflict)}
                       onChange={(checked) => void handleTogglePoolAccount(item.account, checked)}
                     />
-                    <Button
-                      size="xs"
-                      variant={isInspected ? 'solid' : 'ghost'}
-                      tone={isInspected ? 'accent' : 'neutral'}
-                      disabled={Boolean(state.switchingTo) || isInspected}
-                      onPress={() => void handleInspectAccount(item.account)}
-                    >
-                      {isInspected ? '当前查看' : '查看'}
-                    </Button>
-                  </Row>
-
-                  <Row gap="xs" align="center" wrap>
-                    <Badge tone={item.egressId ? 'neutral' : 'danger'}>
-                      {item.egressId ? `出口 ${item.egressId}` : '无出口'}
-                    </Badge>
-                    {poolInfo ? (
-                      <Badge tone={concurrencyTone(poolInfo.activeLeases, poolInfo.maxConcurrent)}>
-                        {`并发 ${poolInfo.activeLeases}/${poolInfo.maxConcurrent}`}
+                    <Row gap="xs" align="center" wrap>
+                      <Badge tone={item.egressId ? 'neutral' : 'danger'}>
+                        {item.egressId ? item.egressId : '无出口'}
                       </Badge>
-                    ) : null}
-                    {hasConflict ? (
-                      <Badge tone="danger">
-                        {state.requireIndependentEgress ? '出口冲突' : '出口无效'}
-                      </Badge>
-                    ) : null}
-                    {poolInfo && poolInfo.cooldownRemainingMs > 0 ? (
-                      <Badge tone="warning">{`冷却 ${formatCooldownSec(poolInfo.cooldownRemainingMs)}`}</Badge>
-                    ) : null}
+                      {poolInfo ? (
+                        <Badge tone={concurrencyTone(poolInfo.activeLeases, poolInfo.maxConcurrent)}>
+                          {`${poolInfo.activeLeases}/${poolInfo.maxConcurrent}`}
+                        </Badge>
+                      ) : null}
+                      {hasConflict ? (
+                        <Badge tone="danger">
+                          {state.requireIndependentEgress ? '出口冲突' : '出口无效'}
+                        </Badge>
+                      ) : !isChecked ? (
+                        <Badge tone="neutral">未启用</Badge>
+                      ) : null}
+                    </Row>
                   </Row>
-
-                  {isChecked ? (
-                    quotaSummary?.status === 'loading' ? (
-                      <Row gap="xs" align="center">
-                        <Spinner label="余额查询中" labelHidden />
-                        <Text size="xs" muted>余额更新中…</Text>
-                      </Row>
-                    ) : quotaSummary?.status === 'ok' ? (
-                      <Row gap="xs" align="center" wrap>
-                        <Badge tone={remainingTone(quotaSummary.fiveHourRemainingPercent)}>
-                          {`5h 剩 ${quotaSummary.fiveHourRemainingPercent !== null ? formatPercent(quotaSummary.fiveHourRemainingPercent) : '—'}`}
-                        </Badge>
-                        <Badge tone={remainingTone(quotaSummary.sevenDayRemainingPercent)}>
-                          {`周 剩 ${quotaSummary.sevenDayRemainingPercent !== null ? formatPercent(quotaSummary.sevenDayRemainingPercent) : '—'}`}
-                        </Badge>
-                      </Row>
-                    ) : quotaSummary?.status === 'error' ? (
-                      <Row gap="xs" align="center" wrap>
-                        <Badge tone="danger">余额失败</Badge>
-                        {shortErr ? <Text size="xs" tone="danger">{shortErr}</Text> : null}
-                      </Row>
-                    ) : cached?.ok && cached.fiveHour ? (
-                      <Row gap="xs" align="center" wrap>
-                        <Badge tone={remainingTone(Math.max(0, 100 - cached.fiveHour.usedPercent))}>
-                          {`5h 剩 ${formatPercent(Math.max(0, 100 - cached.fiveHour.usedPercent))}`}
-                        </Badge>
-                        {cached.sevenDay ? (
-                          <Badge tone={remainingTone(Math.max(0, 100 - cached.sevenDay.usedPercent))}>
-                            {`周 剩 ${formatPercent(Math.max(0, 100 - cached.sevenDay.usedPercent))}`}
-                          </Badge>
-                        ) : null}
-                      </Row>
-                    ) : (
-                      <Text size="xs" muted>余额待拉取</Text>
-                    )
-                  ) : (
-                    <Text size="xs" muted>未启用</Text>
-                  )}
 
                   {hasConflict ? (
                     <Text size="xs" tone="danger">{conflictMessage}</Text>
@@ -822,14 +893,77 @@ export default function Panel() {
 
       <Separator />
 
-      {state.selectedAccount ? (
+      {selectionMode === 'pool' ? (
+        <Stack gap="md">
+          {state.accounts
+            .filter((item) => enabledSet.has(item.account))
+            .map((item) => (
+              <PoolAccountQuotaCard
+                key={item.account}
+                account={item.account}
+                egressId={item.egressId}
+                poolInfo={pool ? pool.accountsByEmail[item.account] ?? null : null}
+                defaultMaxConcurrent={pool?.defaultMaxConcurrent ?? 14}
+                requireIndependentEgress={state.requireIndependentEgress}
+                summary={state.quotaByAccount[item.account] ?? null}
+                cached={state.cacheByAccount[item.account] ?? null}
+                isInspected={item.account === state.selectedAccount}
+                disabledInspect={Boolean(state.switchingTo)}
+                onInspect={() => void handleInspectAccount(item.account)}
+              />
+            ))}
+
+          {state.selectedAccount ? (
+            <Card
+              title={`跨设备会话与设备 · ${state.selectedAccount}`}
+              description={`当前查看会话 · 仅查此 1 个账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`}
+            >
+              <Stack gap="sm">
+                <Row gap="xs" align="center" wrap>
+                  <Badge tone="success">当前查看会话</Badge>
+                  {cloud?.sessionsOk && cloud.activeCount !== null ? (
+                    <Badge tone={cloudActiveTone(cloud.activeCount, selectedMaxConcurrent)}>
+                      {`云端在途 ${cloud.activeCount}`}
+                    </Badge>
+                  ) : null}
+                  {cloud?.sessionsOk && cloud.totalCount !== null ? (
+                    <Badge tone="neutral">
+                      {`云端会话 ${cloud.totalCount}${cloud.truncated ? '+' : ''}`}
+                    </Badge>
+                  ) : null}
+                  {cloud?.devicesOk && cloud.deviceCount !== null ? (
+                    <Badge tone="neutral">{`设备 ${cloud.deviceCount} 台`}</Badge>
+                  ) : null}
+                </Row>
+
+                {cloud && (cloud.sessionsOk || cloud.devicesOk) ? (
+                  <Stack gap="xs">
+                    {cloud.sessionsOk ? (
+                      <Text size="xs" muted>
+                        {`跨设备云端：在途 ${cloud.activeCount ?? 0} · 近10m活跃 ${cloud.recentActiveCount ?? 0} · 总会话 ${cloud.totalCount ?? 0}${cloud.truncated ? '+' : ''}`}
+                      </Text>
+                    ) : null}
+                    {cloud.devicesOk ? (
+                      <Text size="xs" muted>
+                        {deviceHostSummary
+                          ? `已注册设备（${cloud.deviceCount ?? cloud.devices.length} 台）：${deviceHostSummary}`
+                          : `已注册设备：${cloud.deviceCount ?? 0} 台`}
+                      </Text>
+                    ) : null}
+                  </Stack>
+                ) : (
+                  <Text size="xs" muted>
+                    {state.refreshing ? '正在拉取当前查看账号的跨设备会话…' : '暂无跨设备会话摘要。'}
+                  </Text>
+                )}
+              </Stack>
+            </Card>
+          ) : null}
+        </Stack>
+      ) : state.selectedAccount ? (
         <Card
           title={state.selectedAccount}
-          description={
-            selectionMode === 'pool'
-              ? `当前查看账号（跨设备会话仅查此账号）· 每 ${state.pollIntervalMinutes} 分钟自动更新`
-              : `仅轮询当前选中账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`
-          }
+          description={`仅轮询当前选中账号 · 每 ${state.pollIntervalMinutes} 分钟自动更新`}
         >
           <Stack gap="md">
             <Row gap="xs" align="center" wrap>

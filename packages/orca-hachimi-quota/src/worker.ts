@@ -939,12 +939,18 @@ export function buildQuotaSummaryFromSnapshot(
     return {
       account: snap.account,
       status: 'ok',
+      fiveHour: snap.fiveHour ? { ...snap.fiveHour } : null,
+      sevenDay: snap.sevenDay ? { ...snap.sevenDay } : null,
       fiveHourRemainingPercent: remainingPercentFromUsed(snap.fiveHour?.usedPercent),
       sevenDayRemainingPercent: remainingPercentFromUsed(snap.sevenDay?.usedPercent),
       fiveHourUsedPercent: snap.fiveHour ? snap.fiveHour.usedPercent : null,
       sevenDayUsedPercent: snap.sevenDay ? snap.sevenDay.usedPercent : null,
       fiveHourResetsAtMs: snap.fiveHour?.resetsAtMs ?? null,
       sevenDayResetsAtMs: snap.sevenDay?.resetsAtMs ?? null,
+      egressId: snap.egressId ?? null,
+      exitIp: snap.exitIp ?? null,
+      tierName: snap.tierName ?? null,
+      quotaStatus: snap.status ?? null,
       updatedAtMs: snap.fetchedAtMs,
       error: null
     }
@@ -952,12 +958,18 @@ export function buildQuotaSummaryFromSnapshot(
   return {
     account: snap.account,
     status: 'error',
+    fiveHour: prev?.fiveHour ? { ...prev.fiveHour } : null,
+    sevenDay: prev?.sevenDay ? { ...prev.sevenDay } : null,
     fiveHourRemainingPercent: prev?.fiveHourRemainingPercent ?? null,
     sevenDayRemainingPercent: prev?.sevenDayRemainingPercent ?? null,
     fiveHourUsedPercent: prev?.fiveHourUsedPercent ?? null,
     sevenDayUsedPercent: prev?.sevenDayUsedPercent ?? null,
     fiveHourResetsAtMs: prev?.fiveHourResetsAtMs ?? null,
     sevenDayResetsAtMs: prev?.sevenDayResetsAtMs ?? null,
+    egressId: snap.egressId ?? prev?.egressId ?? null,
+    exitIp: snap.exitIp ?? prev?.exitIp ?? null,
+    tierName: snap.tierName ?? prev?.tierName ?? null,
+    quotaStatus: prev?.quotaStatus ?? null,
     updatedAtMs: snap.fetchedAtMs,
     error: snap.error || '查询余额失败'
   }
@@ -970,12 +982,18 @@ export function makeLoadingQuotaSummary(
   return {
     account,
     status: 'loading',
+    fiveHour: prev?.fiveHour ? { ...prev.fiveHour } : null,
+    sevenDay: prev?.sevenDay ? { ...prev.sevenDay } : null,
     fiveHourRemainingPercent: prev?.fiveHourRemainingPercent ?? null,
     sevenDayRemainingPercent: prev?.sevenDayRemainingPercent ?? null,
     fiveHourUsedPercent: prev?.fiveHourUsedPercent ?? null,
     sevenDayUsedPercent: prev?.sevenDayUsedPercent ?? null,
     fiveHourResetsAtMs: prev?.fiveHourResetsAtMs ?? null,
     sevenDayResetsAtMs: prev?.sevenDayResetsAtMs ?? null,
+    egressId: prev?.egressId ?? null,
+    exitIp: prev?.exitIp ?? null,
+    tierName: prev?.tierName ?? null,
+    quotaStatus: prev?.quotaStatus ?? null,
     updatedAtMs: prev?.updatedAtMs ?? null,
     error: null
   }
@@ -1201,19 +1219,63 @@ function readPersisted(raw: unknown): PersistedQuotaData {
   }
   if (rec.quotaByAccount && typeof rec.quotaByAccount === 'object') {
     const validStatuses: AccountQuotaFetchStatus[] = ['ok', 'loading', 'error']
+    const parseWin = (
+      rawWin: unknown,
+      fallbackUsed: number | null,
+      fallbackRem: number | null,
+      fallbackReset: number | null
+    ): QuotaWindow | null => {
+      if (rawWin && typeof rawWin === 'object') {
+        const w = rawWin as Partial<QuotaWindow>
+        const used = toFiniteNumber(w.usedPercent)
+        if (used !== null) {
+          return {
+            usedPercent: used,
+            utilization: toFiniteNumber(w.utilization) ?? used / 100,
+            resetsAtMs: toFiniteNumber(w.resetsAtMs),
+            remaining: toFiniteNumber(w.remaining),
+            total: toFiniteNumber(w.total)
+          }
+        }
+      }
+      const derivedUsed = fallbackUsed ?? (fallbackRem !== null ? Math.round(Math.max(0, 100 - fallbackRem) * 10) / 10 : null)
+      if (derivedUsed === null) return null
+      return {
+        usedPercent: derivedUsed,
+        utilization: derivedUsed / 100,
+        resetsAtMs: fallbackReset,
+        remaining: null,
+        total: null
+      }
+    }
     for (const [key, value] of Object.entries(rec.quotaByAccount as Record<string, unknown>)) {
       if (!value || typeof value !== 'object') continue
       const q = value as Partial<AccountQuotaSummary>
       if (typeof q.account !== 'string' || !q.status || !validStatuses.includes(q.status)) continue
+      const fiveHourUsed = toFiniteNumber(q.fiveHourUsedPercent)
+      const sevenDayUsed = toFiniteNumber(q.sevenDayUsedPercent)
+      const fiveHourRem = toFiniteNumber(q.fiveHourRemainingPercent)
+      const sevenDayRem = toFiniteNumber(q.sevenDayRemainingPercent)
+      const fiveHourReset = toFiniteNumber(q.fiveHourResetsAtMs)
+      const sevenDayReset = toFiniteNumber(q.sevenDayResetsAtMs)
+      const fiveHour = parseWin(q.fiveHour, fiveHourUsed, fiveHourRem, fiveHourReset)
+      const sevenDay = parseWin(q.sevenDay, sevenDayUsed, sevenDayRem, sevenDayReset)
+      const cached = cacheByAccount[key] ?? null
       quotaByAccount[key] = {
         account: q.account,
         status: q.status,
-        fiveHourRemainingPercent: toFiniteNumber(q.fiveHourRemainingPercent),
-        sevenDayRemainingPercent: toFiniteNumber(q.sevenDayRemainingPercent),
-        fiveHourUsedPercent: toFiniteNumber(q.fiveHourUsedPercent),
-        sevenDayUsedPercent: toFiniteNumber(q.sevenDayUsedPercent),
-        fiveHourResetsAtMs: toFiniteNumber(q.fiveHourResetsAtMs),
-        sevenDayResetsAtMs: toFiniteNumber(q.sevenDayResetsAtMs),
+        fiveHour,
+        sevenDay,
+        fiveHourRemainingPercent: fiveHourRem ?? remainingPercentFromUsed(fiveHour?.usedPercent),
+        sevenDayRemainingPercent: sevenDayRem ?? remainingPercentFromUsed(sevenDay?.usedPercent),
+        fiveHourUsedPercent: fiveHourUsed ?? fiveHour?.usedPercent ?? null,
+        sevenDayUsedPercent: sevenDayUsed ?? sevenDay?.usedPercent ?? null,
+        fiveHourResetsAtMs: fiveHourReset ?? fiveHour?.resetsAtMs ?? null,
+        sevenDayResetsAtMs: sevenDayReset ?? sevenDay?.resetsAtMs ?? null,
+        egressId: toOptionalString(q.egressId) ?? cached?.egressId ?? null,
+        exitIp: toOptionalString(q.exitIp) ?? cached?.exitIp ?? null,
+        tierName: toOptionalString(q.tierName) ?? cached?.tierName ?? null,
+        quotaStatus: toOptionalString(q.quotaStatus) ?? cached?.status ?? null,
         updatedAtMs: toFiniteNumber(q.updatedAtMs),
         error: toOptionalString(q.error)
       }
@@ -1296,7 +1358,11 @@ function cloneState(state: QuotaState): QuotaState {
   }
   const quotaByAccount: Record<string, AccountQuotaSummary> = {}
   for (const [k, v] of Object.entries(state.quotaByAccount)) {
-    quotaByAccount[k] = { ...v }
+    quotaByAccount[k] = {
+      ...v,
+      fiveHour: v.fiveHour ? { ...v.fiveHour } : null,
+      sevenDay: v.sevenDay ? { ...v.sevenDay } : null
+    }
   }
   return {
     ...state,

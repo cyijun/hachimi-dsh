@@ -159,24 +159,60 @@ export default defineCheck({
           'alpha@example.com': {
             account: 'alpha@example.com',
             status: 'ok',
+            fiveHour: {
+              usedPercent: 12.5,
+              utilization: 0.125,
+              resetsAtMs: 1798064400000,
+              remaining: 42000,
+              total: 48000
+            },
+            sevenDay: {
+              usedPercent: 4.2,
+              utilization: 0.042,
+              resetsAtMs: 1798611851000,
+              remaining: 927000,
+              total: 967680
+            },
             fiveHourRemainingPercent: 87.5,
             sevenDayRemainingPercent: 95.8,
             fiveHourUsedPercent: 12.5,
             sevenDayUsedPercent: 4.2,
             fiveHourResetsAtMs: 1798064400000,
             sevenDayResetsAtMs: 1798611851000,
+            egressId: 'us-agy',
+            exitIp: '203.0.113.10',
+            tierName: 'Ultra',
+            quotaStatus: 'allowed',
             updatedAtMs: 1798050000000,
             error: null
           },
           'beta@example.com': {
             account: 'beta@example.com',
             status: 'ok',
+            fiveHour: {
+              usedPercent: 38,
+              utilization: 0.38,
+              resetsAtMs: 1798068000000,
+              remaining: 29760,
+              total: 48000
+            },
+            sevenDay: {
+              usedPercent: 18.5,
+              utilization: 0.185,
+              resetsAtMs: 1798615451000,
+              remaining: 788659,
+              total: 967680
+            },
             fiveHourRemainingPercent: 62,
             sevenDayRemainingPercent: 81.5,
             fiveHourUsedPercent: 38,
             sevenDayUsedPercent: 18.5,
-            fiveHourResetsAtMs: 1798064400000,
-            sevenDayResetsAtMs: 1798611851000,
+            fiveHourResetsAtMs: 1798068000000,
+            sevenDayResetsAtMs: 1798615451000,
+            egressId: 'us-agy',
+            exitIp: '203.0.113.10',
+            tierName: 'Ultra',
+            quotaStatus: 'allowed',
             updatedAtMs: 1798050000000,
             error: null
           }

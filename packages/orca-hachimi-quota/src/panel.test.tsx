@@ -265,27 +265,97 @@ function makeState(
       'a@example.com': {
         account: 'a@example.com',
         status: 'ok',
+        fiveHour: {
+          usedPercent: 12,
+          utilization: 0.12,
+          resetsAtMs: 1798064400000,
+          remaining: 42000,
+          total: 48000
+        },
+        sevenDay: {
+          usedPercent: 3,
+          utilization: 0.03,
+          resetsAtMs: 1798611851000,
+          remaining: 927000,
+          total: 967680
+        },
         fiveHourRemainingPercent: 88,
         sevenDayRemainingPercent: 97,
         fiveHourUsedPercent: 12,
         sevenDayUsedPercent: 3,
         fiveHourResetsAtMs: 1798064400000,
         sevenDayResetsAtMs: 1798611851000,
+        egressId: 'us-agy',
+        exitIp: '203.0.113.10',
+        tierName: 'Ultra',
+        quotaStatus: 'allowed',
         updatedAtMs: 1798050000000,
         error: null
       },
       'b@example.com': {
         account: 'b@example.com',
         status: 'ok',
+        fiveHour: {
+          usedPercent: 55,
+          utilization: 0.55,
+          resetsAtMs: 1798068000000,
+          remaining: 21600,
+          total: 48000
+        },
+        sevenDay: {
+          usedPercent: 11,
+          utilization: 0.11,
+          resetsAtMs: 1798615451000,
+          remaining: 861235,
+          total: 967680
+        },
         fiveHourRemainingPercent: 45,
         sevenDayRemainingPercent: 89,
         fiveHourUsedPercent: 55,
         sevenDayUsedPercent: 11,
-        fiveHourResetsAtMs: 1798064400000,
-        sevenDayResetsAtMs: 1798611851000,
+        fiveHourResetsAtMs: 1798068000000,
+        sevenDayResetsAtMs: 1798615451000,
+        egressId: 'jp-8765',
+        exitIp: '203.0.113.11',
+        tierName: 'Ultra',
+        quotaStatus: 'allowed',
         updatedAtMs: 1798050000000,
         error: null
-      }
+      },
+      ...(opts.conflictOnC
+        ? {
+            'c@example.com': {
+              account: 'c@example.com',
+              status: 'ok',
+              fiveHour: {
+                usedPercent: 25,
+                utilization: 0.25,
+                resetsAtMs: 1798071600000,
+                remaining: 36000,
+                total: 48000
+              },
+              sevenDay: {
+                usedPercent: 8,
+                utilization: 0.08,
+                resetsAtMs: 1798619051000,
+                remaining: 890265,
+                total: 967680
+              },
+              fiveHourRemainingPercent: 75,
+              sevenDayRemainingPercent: 92,
+              fiveHourUsedPercent: 25,
+              sevenDayUsedPercent: 8,
+              fiveHourResetsAtMs: 1798071600000,
+              sevenDayResetsAtMs: 1798619051000,
+              egressId: 'us-agy',
+              exitIp: '203.0.113.10',
+              tierName: 'Ultra',
+              quotaStatus: 'allowed',
+              updatedAtMs: 1798050000000,
+              error: null
+            }
+          }
+        : {})
     },
     cacheByAccount: { [selected]: snap },
     cloudActivity: cloud,
@@ -364,20 +434,27 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
   assert.deepEqual(singleCalls, ['b@example.com'])
   assert.ok(view.find({ text: '已用 42%' }))
 
-  // Toggle top mode to 多选（并发池）-> default allows shared egress and displays per-account balances!
+  // Toggle top mode to 多选（并发池）-> renders full quota Card for EACH enabled account (2 cards), NO card for unchecked c@example.com!
   await view.press({ type: 'Button', text: '多选（并发池）' })
   assert.equal(poolCalls.length, 1)
   assert.ok(view.find({ text: '并发池' }))
-  assert.ok(view.find({ text: /已为各启用账号展示余额/ }))
-  assert.ok(view.find({ text: '5h 剩 88%' }))
-  assert.ok(view.find({ text: '周 剩 97%' }))
-  assert.ok(view.find({ text: '5h 剩 45%' }))
-  assert.ok(view.find({ text: '周 剩 89%' }))
+  assert.ok(view.find({ text: /每个已勾选账号展示完整额度卡片/ }))
+  assert.ok(view.find({ type: 'Card', label: 'a@example.com' }))
+  assert.ok(view.find({ type: 'Card', label: 'b@example.com' }))
+  assert.equal(view.find({ type: 'Card', label: 'c@example.com' }), null)
+  assert.ok(view.find({ type: 'Card', label: '跨设备会话与设备 · b@example.com' }))
+  // Both cards display full 5h/7d progress bars & reset times
+  assert.equal(view.findAll({ type: 'Progress', label: '5 小时窗口' }).length, 2)
+  assert.equal(view.findAll({ type: 'Progress', label: '7 天窗口' }).length, 2)
+  assert.ok(view.find({ text: '已用 12%' }))
+  assert.ok(view.find({ text: '已用 3%' }))
+  assert.ok(view.find({ text: '已用 55%' }))
+  assert.ok(view.find({ text: '已用 11%' }))
   assert.ok(view.find({ text: '未启用' }))
   assert.equal(view.find({ text: '出口冲突' }), null)
   assert.ok(view.find({ text: '冷却 45s' }))
 
-  // Shared-egress account c@example.com checkbox is ENABLED and can be checked cleanly!
+  // Shared-egress account c@example.com checkbox is ENABLED -> checking it renders 3 full quota cards!
   const cBoxDefault = view.find({ type: 'Checkbox', label: 'c@example.com' })
   assert.ok(cBoxDefault)
   assert.equal(cBoxDefault.disabled, false)
@@ -385,8 +462,12 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
   await view.toggle({ type: 'Checkbox', label: 'c@example.com' })
   assert.deepEqual(poolCalls.at(-1), ['a@example.com', 'b@example.com', 'c@example.com'])
   assert.ok(view.find({ text: /共用出口：a@example\.com、c@example\.com 共用出口 us-agy/ }))
+  assert.ok(view.find({ type: 'Card', label: 'c@example.com' }))
+  assert.equal(view.findAll({ type: 'Progress', label: '5 小时窗口' }).length, 3)
+  assert.equal(view.findAll({ type: 'Progress', label: '7 天窗口' }).length, 3)
+  assert.ok(view.find({ text: '已用 25%' }))
 
-  // Single-account quota error displays isolated error badge without hiding healthy accounts' balances
+  // Single-account quota error displays isolated error callout inside b's card while a's full card stays intact
   await view.post(
     'quota.updated',
     makeState('a@example.com', 12, 3, {
@@ -398,38 +479,51 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
         'a@example.com': {
           account: 'a@example.com',
           status: 'ok',
+          fiveHour: { usedPercent: 12, utilization: 0.12, resetsAtMs: 1798064400000, remaining: 42000, total: 48000 },
+          sevenDay: { usedPercent: 3, utilization: 0.03, resetsAtMs: 1798611851000, remaining: 927000, total: 967680 },
           fiveHourRemainingPercent: 88,
           sevenDayRemainingPercent: 97,
           fiveHourUsedPercent: 12,
           sevenDayUsedPercent: 3,
           fiveHourResetsAtMs: 1798064400000,
           sevenDayResetsAtMs: 1798611851000,
+          egressId: 'us-agy',
+          exitIp: '203.0.113.10',
+          tierName: 'Ultra',
+          quotaStatus: 'allowed',
           updatedAtMs: 1798050000000,
           error: null
         },
         'b@example.com': {
           account: 'b@example.com',
           status: 'error',
+          fiveHour: null,
+          sevenDay: null,
           fiveHourRemainingPercent: null,
           sevenDayRemainingPercent: null,
           fiveHourUsedPercent: null,
           sevenDayUsedPercent: null,
           fiveHourResetsAtMs: null,
           sevenDayResetsAtMs: null,
+          egressId: 'jp-8765',
+          exitIp: null,
+          tierName: null,
+          quotaStatus: null,
           updatedAtMs: 1798050000000,
           error: 'proxy timeout'
         }
       }
     })
   )
-  assert.ok(view.find({ text: '5h 剩 88%' }))
-  assert.ok(view.find({ text: '余额失败' }))
+  assert.ok(view.find({ type: 'Card', label: 'a@example.com' }))
+  assert.ok(view.find({ text: '已用 12%' }))
+  assert.ok(view.find({ type: 'Card', label: 'b@example.com' }))
   assert.ok(view.find({ text: 'proxy timeout' }))
 
-  // Inspect another account -> calls account.inspect without modifying pool
-  await view.press({ type: 'Button', text: '查看' })
+  // Clicking 查看跨设备会话 on b's card calls account.inspect and switches bottom cross-device card without altering pool
+  await view.press({ type: 'Button', text: '查看跨设备会话' })
   assert.equal(inspectCalls.length, 1)
-  assert.ok(view.find({ text: '已用 77%' }))
+  assert.ok(view.find({ type: 'Card', label: '跨设备会话与设备 · b@example.com' }))
 
   // If user manually enables strict requireIndependentEgress=true, conflicting c@example.com IS blocked
   await view.post(

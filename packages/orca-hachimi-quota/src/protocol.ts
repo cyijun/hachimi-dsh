@@ -80,6 +80,10 @@ export type AccountQuotaFetchStatus = 'ok' | 'loading' | 'error'
 export interface AccountQuotaSummary {
   account: string
   status: AccountQuotaFetchStatus
+  /** Full 5-hour quota window (usedPercent, resetsAtMs, remaining, total) for rendering a complete quota card. */
+  fiveHour: QuotaWindow | null
+  /** Full 7-day quota window (usedPercent, resetsAtMs, remaining, total) for rendering a complete quota card. */
+  sevenDay: QuotaWindow | null
   /** Remaining 5-hour quota percentage in [0, 100], rounded to 1 decimal place. */
   fiveHourRemainingPercent: number | null
   /** Remaining 7-day quota percentage in [0, 100], rounded to 1 decimal place. */
@@ -88,6 +92,10 @@ export interface AccountQuotaSummary {
   sevenDayUsedPercent: number | null
   fiveHourResetsAtMs: number | null
   sevenDayResetsAtMs: number | null
+  egressId: string | null
+  exitIp: string | null
+  tierName: string | null
+  quotaStatus: string | null
   updatedAtMs: number | null
   error: string | null
 }
