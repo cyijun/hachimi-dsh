@@ -499,7 +499,7 @@ export default function Panel() {
                 set(loginFormOpen, !formOpen)
               }}
             >
-              + 登录账号
+              登录账号
             </Button>
             <Button
               variant="ghost"
@@ -648,7 +648,7 @@ export default function Panel() {
           <EmptyState
             icon="agent"
             title="未找到已登录的 Janus 账号"
-            description="点击上方「+ 登录账号」完成 PKCE 登录，或在终端登录后点击重新扫描。"
+            description="点击上方「登录账号」完成 PKCE 登录，或在终端登录后点击重新扫描。"
           >
             <Button variant="outline" icon="refresh" onPress={() => void handleReloadAccounts()}>
               重新扫描账号

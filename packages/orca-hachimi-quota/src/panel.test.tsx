@@ -387,7 +387,8 @@ test('supports panel PKCE login flow (--no-browser), callback submission, cancel
   })
 
   const view = await mount(panel, { host })
-  await view.press({ type: 'Button', text: '+ 登录账号' })
+  assert.equal(view.find({ type: 'Button', text: '+ 登录账号' }), null)
+  await view.press({ type: 'Button', text: '登录账号' })
   assert.ok(view.find({ type: 'Card', label: '登录账号（PKCE）' }))
 
   await view.type({ type: 'Input', label: 'Google 账号邮箱' }, 'new@example.com')
