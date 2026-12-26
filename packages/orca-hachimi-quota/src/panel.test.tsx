@@ -5,9 +5,11 @@ import type {
   CloudActivitySnapshot,
   ConfiguredEgressInfo,
   CordisHardcodeWarning,
+  EgressUpsertInput,
   LoginFlowState,
   PoolStatusSnapshot,
-  QuotaState
+  QuotaState,
+  RefreshPolicyState
 } from './protocol'
 
 const SAMPLE_EGRESSES: ConfiguredEgressInfo[] = [
@@ -54,10 +56,12 @@ function makePool(
     requireIndependentEgress?: boolean
     cooldownOnB?: number
     enabledAccounts?: string[]
+    defaultMaxConcurrent?: number
   } = {}
 ): PoolStatusSnapshot {
   const enabledList = opts.enabledAccounts ?? ['a@example.com', 'b@example.com']
   const requireIndependentEgress = opts.requireIndependentEgress === true
+  const maxConc = opts.defaultMaxConcurrent ?? 14
   const sharesUsAgy =
     Boolean(opts.conflictOnC) && enabledList.includes('a@example.com') && enabledList.includes('c@example.com')
   const sharedGroups = sharesUsAgy
@@ -72,14 +76,14 @@ function makePool(
     : []
   return {
     mode,
-    defaultMaxConcurrent: 14,
+    defaultMaxConcurrent: maxConc,
     requireIndependentEgress,
     enabledAccounts: enabledList,
     configuredEgresses: SAMPLE_EGRESSES,
     sharedEgressGroups: sharedGroups,
     sharedEgressNotice: sharedGroups[0]?.detail ?? null,
     totalActiveLeases: 3,
-    totalCapacity: enabledList.length * 14,
+    totalCapacity: enabledList.length * maxConc,
     enabledCount: enabledList.length,
     eligibleCount: enabledList.length,
     fetchedAtMs: 1798050000000,
@@ -96,7 +100,7 @@ function makePool(
         independentEgressOk: true,
         independentEgressReason: null,
         activeLeases: 3,
-        maxConcurrent: 14,
+        maxConcurrent: maxConc,
         cooldownUntilMs: null,
         cooldownRemainingMs: 0,
         cooldownReason: null
@@ -112,7 +116,7 @@ function makePool(
         independentEgressOk: true,
         independentEgressReason: null,
         activeLeases: 0,
-        maxConcurrent: 14,
+        maxConcurrent: maxConc,
         cooldownUntilMs: opts.cooldownOnB ? 1798050000000 + opts.cooldownOnB : null,
         cooldownRemainingMs: opts.cooldownOnB ?? 0,
         cooldownReason: opts.cooldownOnB ? 'RESOURCE_EXHAUSTED' : null
@@ -130,7 +134,7 @@ function makePool(
               independentEgressOk: !requireIndependentEgress,
               independentEgressReason: requireIndependentEgress ? 'shared egressId "us-agy" with a@example.com' : null,
               activeLeases: 0,
-              maxConcurrent: 14,
+              maxConcurrent: maxConc,
               cooldownUntilMs: null,
               cooldownRemainingMs: 0,
               cooldownReason: null
@@ -153,9 +157,19 @@ function makeCloud(account: string): CloudActivitySnapshot {
     activeCount: 4,
     activeCheckMethod: 'list_conversation_turns_completeness',
     recentActiveCount: 6,
+    sessions: [
+      {
+        cid: 'conv-1',
+        title: 'Implement v0.5.0 panel',
+        status: 'active',
+        updatedAtMs: 1798049950000,
+        deviceHost: 'studio-mac'
+      }
+    ],
     sessionsError: null,
     devicesOk: true,
     deviceCount: 2,
+    activeDeviceCount24h: 2,
     devices: [
       { host: 'studio-mac', updatedAtMs: 1798050000000, toolDeclCount: 8 },
       { host: 'gpu-node', updatedAtMs: 1798049900000, toolDeclCount: 0 }
@@ -174,9 +188,13 @@ function makeState(
     enabledAccounts?: string[]
     conflictOnC?: boolean
     cooldownOnB?: number
+    defaultMaxConcurrent?: number
     cordisHardcodeWarning?: CordisHardcodeWarning | null
     loginFlow?: LoginFlowState
     quotaByAccount?: Record<string, AccountQuotaSummary>
+    refreshPolicy?: Partial<RefreshPolicyState>
+    cloudActivity?: CloudActivitySnapshot | null
+    lastNotice?: string | null
   } = {}
 ): QuotaState {
   const mode = opts.mode ?? 'single'
@@ -186,7 +204,8 @@ function makeState(
     conflictOnC: opts.conflictOnC,
     requireIndependentEgress,
     cooldownOnB: opts.cooldownOnB,
-    enabledAccounts
+    enabledAccounts,
+    defaultMaxConcurrent: opts.defaultMaxConcurrent
   })
   const snap = {
     ok: true,
@@ -212,7 +231,18 @@ function makeState(
     },
     error: null
   }
-  const cloud = makeCloud(selected)
+  const cloud = opts.cloudActivity !== undefined ? opts.cloudActivity : null
+  const refreshPolicy: RefreshPolicyState = {
+    baseIntervalMinutes: 30,
+    effectiveIntervalMinutes: 30,
+    activeDeviceCount: 1,
+    multiDeviceThrottled: false,
+    consecutiveRateLimits: 0,
+    backoffUntilMs: null,
+    lastSuccessAtMs: 1798050000000,
+    nextRefreshAtMs: 1798051800000,
+    ...opts.refreshPolicy
+  }
   return {
     selectedAccount: selected,
     activeAccount: selected,
@@ -266,15 +296,15 @@ function makeState(
         account: 'a@example.com',
         status: 'ok',
         fiveHour: {
-          usedPercent: 12,
-          utilization: 0.12,
+          usedPercent: selected === 'a@example.com' ? used5h : 12,
+          utilization: (selected === 'a@example.com' ? used5h : 12) / 100,
           resetsAtMs: 1798064400000,
           remaining: 42000,
           total: 48000
         },
         sevenDay: {
-          usedPercent: 3,
-          utilization: 0.03,
+          usedPercent: selected === 'a@example.com' ? used7d : 3,
+          utilization: (selected === 'a@example.com' ? used7d : 3) / 100,
           resetsAtMs: 1798611851000,
           remaining: 927000,
           total: 967680
@@ -296,15 +326,15 @@ function makeState(
         account: 'b@example.com',
         status: 'ok',
         fiveHour: {
-          usedPercent: 55,
-          utilization: 0.55,
+          usedPercent: selected === 'b@example.com' ? used5h : 55,
+          utilization: (selected === 'b@example.com' ? used5h : 55) / 100,
           resetsAtMs: 1798068000000,
           remaining: 21600,
           total: 48000
         },
         sevenDay: {
-          usedPercent: 11,
-          utilization: 0.11,
+          usedPercent: selected === 'b@example.com' ? used7d : 11,
+          utilization: (selected === 'b@example.com' ? used7d : 11) / 100,
           resetsAtMs: 1798615451000,
           remaining: 861235,
           total: 967680
@@ -359,16 +389,21 @@ function makeState(
     },
     cacheByAccount: { [selected]: snap },
     cloudActivity: cloud,
-    cloudCacheByAccount: { [selected]: cloud },
+    cloudCacheByAccount: cloud ? { [selected]: cloud } : {},
+    activeDeviceCountByAccount: cloud ? { [selected]: cloud.activeDeviceCount24h } : {},
+    cloudQueryingAccount: null,
     pool,
+    refreshPolicy,
     refreshing: false,
     switchingTo: null,
-    pollIntervalMinutes: 5,
-    lastError: null
+    busyAction: null,
+    pollIntervalMinutes: refreshPolicy.baseIntervalMinutes,
+    lastError: null,
+    lastNotice: opts.lastNotice ?? null
   }
 }
 
-test('allows checking shared-egress accounts by default in pool mode, enforces conflicts only under strict requireIndependentEgress=true, and inspects accounts without changing pool', async () => {
+test('single/pool quota cards, per-card single refresh, cordis one-click fix, rebind egress, and two-step confirm remove', async () => {
   let state = makeState('a@example.com', 12, 3, {
     mode: 'single',
     conflictOnC: true,
@@ -376,46 +411,62 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
     cordisHardcodeWarning: {
       filePath: '~/.dsh/profiles/acp/cordis.patch.yml',
       fields: ['account'],
-      message: '检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 account，建议注释掉以免覆盖面板切换。'
+      message: '检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 account，建议备份并注释以免覆盖面板切换。'
     }
   })
 
-  const singleCalls: string[] = []
+  const refreshAccountCalls: string[] = []
+  const rebindCalls: Array<{ account: string; egressId: string }> = []
+  const removeCalls: string[] = []
   const poolCalls: string[][] = []
-  const inspectCalls: string[] = []
-  let refreshed = 0
+  let cordisFixCalls = 0
+  let refreshAllCalls = 0
 
   const host = mockHost({
     requests: {
       'quota.getState': () => state,
       'quota.refresh': () => {
-        refreshed += 1
+        refreshAllCalls += 1
         return state
       },
-      'account.reload': () => state,
-      'mode.setSingleAccount': ({ account }) => {
-        singleCalls.push(account)
-        state = makeState(account, 42, 9, { mode: 'single', conflictOnC: true, requireIndependentEgress: false })
+      'quota.refreshAccount': ({ account }) => {
+        refreshAccountCalls.push(account)
+        return state
+      },
+      'cordis.fixHardcode': () => {
+        cordisFixCalls += 1
+        state = makeState('a@example.com', 12, 3, {
+          mode: 'single',
+          conflictOnC: true,
+          cordisHardcodeWarning: null,
+          lastNotice: '已备份至 cordis.patch.yml.bak-20261226并注释 account'
+        })
+        return state
+      },
+      'account.setEgress': ({ account, egressId }) => {
+        rebindCalls.push({ account, egressId })
+        state = makeState(state.selectedAccount!, 12, 3, {
+          mode: state.selectionMode,
+          conflictOnC: true,
+          lastNotice: `已将 ${account} 改绑至出口 ${egressId}`
+        })
+        return state
+      },
+      'account.remove': ({ account }) => {
+        removeCalls.push(account)
+        state = makeState('a@example.com', 12, 3, {
+          mode: state.selectionMode,
+          lastNotice: `已移除账号 ${account}`
+        })
         return state
       },
       'mode.setPoolMode': ({ enabledAccounts }) => {
         poolCalls.push(enabledAccounts)
-        state = makeState(state.selectedAccount!, 55, 11, {
+        state = makeState('a@example.com', 12, 3, {
           mode: 'pool',
           enabledAccounts,
           conflictOnC: true,
-          requireIndependentEgress: false,
           cooldownOnB: 45_000
-        })
-        return state
-      },
-      'account.inspect': ({ account }) => {
-        inspectCalls.push(account)
-        state = makeState(account, 77, 15, {
-          mode: 'pool',
-          enabledAccounts: state.enabledAccounts,
-          conflictOnC: true,
-          requireIndependentEgress: false
         })
         return state
       }
@@ -424,223 +475,202 @@ test('allows checking shared-egress accounts by default in pool mode, enforces c
 
   const view = await mount(panel, { host })
   assert.ok(view.find({ text: '单账号' }))
+  assert.ok(view.find({ text: /自动约 30m/ }))
   assert.ok(view.find({ text: /硬编码了 account/ }))
-  assert.ok(view.find({ text: '本机并发 3/14' }))
-  assert.ok(view.find({ text: '云端在途 4' }))
-  assert.ok(view.find({ text: '已用 12%' }))
 
-  // Single mode: click b@example.com switches global active account
-  await view.press({ type: 'ListItem', label: 'b@example.com' })
-  assert.deepEqual(singleCalls, ['b@example.com'])
-  assert.ok(view.find({ text: '已用 42%' }))
+  // 1. One-click backup & comment cordis hardcode
+  await view.press({ type: 'Button', text: '备份并注释硬编码' })
+  assert.equal(cordisFixCalls, 1)
+  assert.equal(view.find({ text: '备份并注释硬编码' }), null)
+  assert.ok(view.find({ text: /cordis\.patch\.yml\.bak-/ }))
 
-  // Toggle top mode to 多选（并发池）-> renders full quota Card for EACH enabled account (2 cards), NO card for unchecked c@example.com!
+  // 2. Per-card independent refresh button
+  await view.press({ type: 'Button', text: '单独刷新' })
+  assert.deepEqual(refreshAccountCalls, ['a@example.com'])
+
+  // 3. Rebind egress on first account row
+  const rebindBtns = view.findAll({ type: 'Button', text: '改绑出口' })
+  assert.ok(rebindBtns.length >= 2)
+  await view.press(rebindBtns[0])
+  await view.select({ type: 'Select', label: '为 a@example.com 选择出口' }, 'jp-8765')
+  await view.press({ type: 'Button', text: '确认改绑' })
+  assert.deepEqual(rebindCalls, [{ account: 'a@example.com', egressId: 'jp-8765' }])
+
+  // 4. Remove account MUST require inline two-step confirmation (1st click does NOT call account.remove!)
+  const removeBtns = view.findAll({ type: 'Button', text: '移除' })
+  await view.press(removeBtns[1])
+  assert.equal(removeCalls.length, 0, 'first click must only open confirmation, never delete immediately')
+  assert.ok(view.find({ type: 'Callout', label: '确认移除 b@example.com？' }))
+  await view.press({ type: 'Button', text: '取消' })
+  assert.equal(removeCalls.length, 0)
+
+  // Confirm delete on second click
+  await view.press(view.findAll({ type: 'Button', text: '移除' })[1])
+  await view.press({ type: 'Button', text: '确认移除' })
+  assert.deepEqual(removeCalls, ['b@example.com'])
+
+  // 5. Switch to pool mode -> renders full quota card per enabled account
   await view.press({ type: 'Button', text: '多选（并发池）' })
   assert.equal(poolCalls.length, 1)
-  assert.ok(view.find({ text: '并发池' }))
-  assert.ok(view.find({ text: /每个已勾选账号展示完整额度卡片/ }))
-  assert.ok(view.find({ type: 'Card', label: 'a@example.com' }))
-  assert.ok(view.find({ type: 'Card', label: 'b@example.com' }))
-  assert.equal(view.find({ type: 'Card', label: 'c@example.com' }), null)
-  assert.ok(view.find({ type: 'Card', label: '跨设备会话与设备 · b@example.com' }))
-  // Both cards display full 5h/7d progress bars & reset times
+  assert.equal(view.findAll({ type: 'Button', text: '单独刷新' }).length, 2)
   assert.equal(view.findAll({ type: 'Progress', label: '5 小时窗口' }).length, 2)
-  assert.equal(view.findAll({ type: 'Progress', label: '7 天窗口' }).length, 2)
-  assert.ok(view.find({ text: '已用 12%' }))
-  assert.ok(view.find({ text: '已用 3%' }))
-  assert.ok(view.find({ text: '已用 55%' }))
-  assert.ok(view.find({ text: '已用 11%' }))
-  assert.ok(view.find({ text: '未启用' }))
-  assert.equal(view.find({ text: '出口冲突' }), null)
-  assert.ok(view.find({ text: '冷却 45s' }))
 
-  // Shared-egress account c@example.com checkbox is ENABLED -> checking it renders 3 full quota cards!
-  const cBoxDefault = view.find({ type: 'Checkbox', label: 'c@example.com' })
-  assert.ok(cBoxDefault)
-  assert.equal(cBoxDefault.disabled, false)
-
-  await view.toggle({ type: 'Checkbox', label: 'c@example.com' })
-  assert.deepEqual(poolCalls.at(-1), ['a@example.com', 'b@example.com', 'c@example.com'])
-  assert.ok(view.find({ text: /共用出口：a@example\.com、c@example\.com 共用出口 us-agy/ }))
-  assert.ok(view.find({ type: 'Card', label: 'c@example.com' }))
-  assert.equal(view.findAll({ type: 'Progress', label: '5 小时窗口' }).length, 3)
-  assert.equal(view.findAll({ type: 'Progress', label: '7 天窗口' }).length, 3)
-  assert.ok(view.find({ text: '已用 25%' }))
-
-  // Single-account quota error displays isolated error callout inside b's card while a's full card stays intact
-  await view.post(
-    'quota.updated',
-    makeState('a@example.com', 12, 3, {
-      mode: 'pool',
-      enabledAccounts: ['a@example.com', 'b@example.com'],
-      conflictOnC: true,
-      requireIndependentEgress: false,
-      quotaByAccount: {
-        'a@example.com': {
-          account: 'a@example.com',
-          status: 'ok',
-          fiveHour: { usedPercent: 12, utilization: 0.12, resetsAtMs: 1798064400000, remaining: 42000, total: 48000 },
-          sevenDay: { usedPercent: 3, utilization: 0.03, resetsAtMs: 1798611851000, remaining: 927000, total: 967680 },
-          fiveHourRemainingPercent: 88,
-          sevenDayRemainingPercent: 97,
-          fiveHourUsedPercent: 12,
-          sevenDayUsedPercent: 3,
-          fiveHourResetsAtMs: 1798064400000,
-          sevenDayResetsAtMs: 1798611851000,
-          egressId: 'us-agy',
-          exitIp: '203.0.113.10',
-          tierName: 'Ultra',
-          quotaStatus: 'allowed',
-          updatedAtMs: 1798050000000,
-          error: null
-        },
-        'b@example.com': {
-          account: 'b@example.com',
-          status: 'error',
-          fiveHour: null,
-          sevenDay: null,
-          fiveHourRemainingPercent: null,
-          sevenDayRemainingPercent: null,
-          fiveHourUsedPercent: null,
-          sevenDayUsedPercent: null,
-          fiveHourResetsAtMs: null,
-          sevenDayResetsAtMs: null,
-          egressId: 'jp-8765',
-          exitIp: null,
-          tierName: null,
-          quotaStatus: null,
-          updatedAtMs: 1798050000000,
-          error: 'proxy timeout'
-        }
-      }
-    })
-  )
-  assert.ok(view.find({ type: 'Card', label: 'a@example.com' }))
-  assert.ok(view.find({ text: '已用 12%' }))
-  assert.ok(view.find({ type: 'Card', label: 'b@example.com' }))
-  assert.ok(view.find({ text: 'proxy timeout' }))
-
-  // Clicking 查看跨设备会话 on b's card calls account.inspect and switches bottom cross-device card without altering pool
-  await view.press({ type: 'Button', text: '查看跨设备会话' })
-  assert.equal(inspectCalls.length, 1)
-  assert.ok(view.find({ type: 'Card', label: '跨设备会话与设备 · b@example.com' }))
-
-  // If user manually enables strict requireIndependentEgress=true, conflicting c@example.com IS blocked
-  await view.post(
-    'quota.updated',
-    makeState('a@example.com', 55, 11, {
-      mode: 'pool',
-      enabledAccounts: ['a@example.com', 'b@example.com'],
-      conflictOnC: true,
-      requireIndependentEgress: true
-    })
-  )
-  assert.ok(view.find({ text: '出口冲突' }))
-  assert.ok(view.find({ text: '与 a@example.com 共用出口 us-agy' }))
-  const cBoxStrict = view.find({ type: 'Checkbox', label: 'c@example.com' })
-  assert.ok(cBoxStrict)
-  assert.equal(cBoxStrict.disabled, true)
-
-  // Refresh button works
-  await view.press({ label: '刷新当前账号额度' })
-  assert.equal(refreshed, 1)
+  // 6. Top refresh-all button
+  await view.press({ type: 'Button', text: '全部刷新' })
+  assert.equal(refreshAllCalls, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])
   await view.unmount()
 })
 
-test('supports panel PKCE login flow (--no-browser), callback submission, cancellation, and auto-collapse on success', async () => {
-  let state = makeState('a@example.com', 10, 2, { mode: 'single' })
-  const startCalls: Array<{ account: string; egressId: string; noBrowser?: boolean }> = []
-  const callbackCalls: string[] = []
-  let cancelCalls = 0
+test('four collapsible drawers: on-demand cloud query, PKCE login, egress upsert, and concurrency/refresh settings', async () => {
+  let state = makeState('a@example.com', 10, 2, {
+    mode: 'pool',
+    cooldownOnB: 45_000,
+    defaultMaxConcurrent: 14,
+    refreshPolicy: {
+      baseIntervalMinutes: 30,
+      effectiveIntervalMinutes: 30,
+      activeDeviceCount: 1,
+      multiDeviceThrottled: false
+    }
+  })
+
+  const cloudQueries: Array<string | undefined> = []
+  const egressUpserts: EgressUpsertInput[] = []
+  const poolUpdates: Array<{ maxConcurrent?: number; requireIndependentEgress?: boolean }> = []
+  const pollChanges: number[] = []
+  let cooldownClears = 0
+  const loginStarts: Array<{ account: string; egressId: string; noBrowser?: boolean }> = []
 
   const host = mockHost({
     requests: {
       'quota.getState': () => state,
-      'quota.refresh': () => state,
-      'account.reload': () => state,
-      'login.start': (input) => {
-        startCalls.push(input)
+      'cloud.query': (input) => {
+        cloudQueries.push(input?.account)
+        const target = input?.account || 'a@example.com'
+        state = makeState(target, 10, 2, {
+          mode: 'pool',
+          cooldownOnB: 45_000,
+          cloudActivity: makeCloud(target),
+          refreshPolicy: {
+            baseIntervalMinutes: 30,
+            effectiveIntervalMinutes: 45,
+            activeDeviceCount: 2,
+            multiDeviceThrottled: true
+          }
+        })
+        return state
+      },
+      'egress.upsert': (input) => {
+        egressUpserts.push(input)
         state = makeState('a@example.com', 10, 2, {
-          mode: 'single',
+          mode: 'pool',
+          cooldownOnB: 45_000,
+          lastNotice: `已新增出口 ${input.egressId}（出口 IP 203.0.113.99）`
+        })
+        return state
+      },
+      'pool.updateSettings': (input) => {
+        poolUpdates.push(input)
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'pool',
+          cooldownOnB: 45_000,
+          defaultMaxConcurrent: input.maxConcurrent ?? state.pool!.defaultMaxConcurrent,
+          requireIndependentEgress: input.requireIndependentEgress ?? state.requireIndependentEgress
+        })
+        return state
+      },
+      'pool.clearCooldown': () => {
+        cooldownClears += 1
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'pool',
+          cooldownOnB: 0,
+          lastNotice: '已清除 1 个账号的冷却态'
+        })
+        return state
+      },
+      'settings.setPollInterval': ({ pollIntervalMinutes }) => {
+        pollChanges.push(pollIntervalMinutes)
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'pool',
+          refreshPolicy: {
+            baseIntervalMinutes: pollIntervalMinutes,
+            effectiveIntervalMinutes: pollIntervalMinutes,
+            activeDeviceCount: 1,
+            multiDeviceThrottled: false
+          }
+        })
+        return state
+      },
+      'login.start': (input) => {
+        loginStarts.push(input)
+        state = makeState('a@example.com', 10, 2, {
+          mode: 'pool',
           loginFlow: {
             status: input.noBrowser ? 'awaiting_paste' : 'awaiting_browser',
             account: input.account,
             egressId: input.egressId,
             noBrowser: Boolean(input.noBrowser),
-            authUrl: 'https://accounts.google.com/o/oauth2/auth?state=s123&code_challenge=cc',
+            authUrl: 'https://accounts.google.com/o/oauth2/auth?state=s1',
             startedAtMs: 1798050000000,
             error: null
           }
         })
-        return state
-      },
-      'login.submitCallback': ({ input }) => {
-        callbackCalls.push(input)
-        state = makeState('a@example.com', 10, 2, {
-          mode: 'single',
-          loginFlow: {
-            status: 'exchanging',
-            account: 'new@example.com',
-            egressId: 'jp-8765',
-            noBrowser: true,
-            authUrl: 'https://accounts.google.com/o/oauth2/auth?state=s123&code_challenge=cc',
-            startedAtMs: 1798050000000,
-            error: null
-          }
-        })
-        return state
-      },
-      'login.cancel': () => {
-        cancelCalls += 1
-        state = makeState('a@example.com', 10, 2, { mode: 'single', loginFlow: IDLE_LOGIN })
         return state
       }
     }
   })
 
   const view = await mount(panel, { host })
-  assert.equal(view.find({ type: 'Button', text: '+ 登录账号' }), null)
-  await view.press({ type: 'Button', text: '登录账号' })
-  assert.ok(view.find({ type: 'Card', label: '登录账号（PKCE）' }))
 
-  await view.type({ type: 'Input', label: 'Google 账号邮箱' }, 'new@example.com')
-  await view.select({ type: 'Select', label: '绑定独立出口（egressId）' }, 'jp-8765')
-  await view.toggle({ type: 'Checkbox', label: '无浏览器（手动粘贴回调）' })
+  // All 4 drawers start collapsed by default!
+  const collapsibles = view.findAll({ type: 'Collapsible' })
+  assert.equal(collapsibles.length, 4)
+  for (const c of collapsibles) {
+    assert.equal(c.props.open, false, `drawer ${String(c.label)} must start collapsed`)
+  }
+
+  // Drawer 1: on-demand cloud sessions & devices query -> shows sessions, devices, and multi-device throttle badge
+  await view.toggle({ type: 'Collapsible', label: '跨设备会话与设备（按需查询）' })
+  await view.press({ type: 'Button', text: '查询跨设备会话与设备' })
+  assert.deepEqual(cloudQueries, ['a@example.com'])
+  assert.ok(view.find({ text: 'Implement v0.5.0 panel' }))
+  assert.ok(view.find({ text: 'studio-mac' }))
+  assert.ok(view.find({ text: '多设备降频 ~45m' }))
+
+  // Drawer 2: re-login prefill from account row auto-opens login drawer with email pre-filled
+  const reloginBtns = view.findAll({ type: 'Button', text: '重登/续期' })
+  await view.press(reloginBtns[0])
+  assert.equal(view.find({ type: 'Button', text: '+ 发起登录' }), null)
   await view.press({ type: 'Button', text: '发起登录' })
+  assert.deepEqual(loginStarts, [{ account: 'a@example.com', egressId: 'us-agy', noBrowser: false }])
 
-  assert.deepEqual(startCalls, [{ account: 'new@example.com', egressId: 'jp-8765', noBrowser: true }])
-  assert.ok(view.find({ text: /accounts\.google\.com/ }))
+  // Drawer 3: egress upsert form
+  await view.toggle({ type: 'Collapsible', label: '代理出口管理（guard.json）' })
+  await view.type({ type: 'Input', label: '出口 ID（egressId）' }, 'sg-new')
+  await view.type({ type: 'Input', label: '代理主机（IPv4）' }, '198.51.100.55')
+  await view.type({ type: 'Input', label: '端口（1–65535）' }, '8899')
+  await view.type({ type: 'Input', label: '地区（可选）' }, 'SG')
+  await view.press({ type: 'Button', text: '探测出口 IP 并保存' })
+  assert.deepEqual(egressUpserts, [
+    { egressId: 'sg-new', type: 'http-connect', host: '198.51.100.55', port: 8899, region: 'SG' }
+  ])
 
-  await view.type({ type: 'Input', label: '回调 URL 或授权码' }, 'http://127.0.0.1:49152/?state=s123&code=abc')
-  await view.press({ type: 'Button', text: '提交回调' })
-  assert.deepEqual(callbackCalls, ['http://127.0.0.1:49152/?state=s123&code=abc'])
-  assert.ok(view.find({ text: '正在通过锁出口换取令牌…' }))
+  // Drawer 4: concurrency & refresh settings (poll interval, maxConcurrent slider, clear cooldown, independent egress switch)
+  await view.toggle({ type: 'Collapsible', label: '并发与刷新设置' })
+  await view.select({ type: 'Select', label: '自动刷新间隔' }, '60')
+  assert.deepEqual(pollChanges, [60])
 
-  // Cancel works while exchanging
-  await view.press({ type: 'Button', text: '取消' })
-  assert.equal(cancelCalls, 1)
+  await view.slide({ type: 'Slider', label: '单账号并发上限（1–15）' }, 10)
+  await view.press({ type: 'Button', text: '应用并发上限' })
 
-  // Worker pushes succeeded -> login form auto-collapses and shows success banner
-  await view.post(
-    'quota.updated',
-    makeState('a@example.com', 10, 2, {
-      mode: 'single',
-      loginFlow: {
-        status: 'succeeded',
-        account: 'new@example.com',
-        egressId: 'jp-8765',
-        noBrowser: true,
-        authUrl: null,
-        startedAtMs: 1798050000000,
-        error: null
-      }
-    })
-  )
-  assert.equal(view.find({ type: 'Card', label: '登录账号（PKCE）' }), null)
-  assert.ok(view.find({ text: '已完成 new@example.com 登录' }))
+  await view.toggle({ type: 'Switch', label: '严格要求独立出口' })
+  assert.deepEqual(poolUpdates, [{ maxConcurrent: 10 }, { requireIndependentEgress: true }])
+
+  await view.press({ type: 'Button', text: '清除冷却' })
+  assert.equal(cooldownClears, 1)
 
   assert.deepEqual(view.errors, [])
   assert.deepEqual(view.refusals, [])

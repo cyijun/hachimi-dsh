@@ -112,10 +112,13 @@ $GEM_CLI auth list --with-quota     # 同时拉取实时 5h / 7d 配额
 # 4. 切换默认活跃账号（原子写入 $HACHIMI_ROOT/state/active-account.json，0600）
 $GEM_CLI auth use <your-email>
 
-# 5. 安全移除账号（校验路径位于 gem-homes 内；若移除的是活跃账号则同步清理 active-account.json）
+# 5. 账号改绑代理出口（校验账号与 guard.json 目标出口存在，保留原令牌/deviceId，0600 原子写入，绝不回显令牌）
+$GEM_CLI auth set-egress <your-email> --egress <egress-id> --json
+
+# 6. 安全移除账号（校验路径位于 gem-homes 内；若移除的是活跃账号则同步清理 active-account.json）
 $GEM_CLI auth remove <your-email> --yes
 
-# 6. 只读查看跨设备云端会话摘要与已注册设备（走账号锁出口，零 Gemini 对话轮次消耗）
+# 7. 只读查看跨设备云端会话摘要与已注册设备（走账号锁出口，零 Gemini 对话轮次消耗）
 $GEM_CLI sessions [--account <your-email>] [--limit 10] [--max-pages 10] [--no-active-check] [--json]
 $GEM_CLI devices [--account <your-email>] [--json]
 ```
@@ -145,9 +148,15 @@ $GEM_CLI pool status --json
 # 查看 guard.json 中已配置的脱敏出口元数据（绝不输出代理用户名/密码/密钥）
 $GEM_CLI egress list --json
 
-# 配置单账号并发软上限（1–15，默认 14）或启用/禁用该账号参与调度
+# 探测代理出口真实 IP（不改写 guard.json）或探测并原子新增/更新 guard.json（0600，保留既有出口与凭据；探测失败拒绝写入）
+$GEM_CLI egress probe --type http-connect --host <ipv4> --port <port> --json
+$GEM_CLI egress upsert --id <egress-id> --type http-connect --host <ipv4> --port <port> [--region US] [--tz America/Los_Angeles] --json
+
+# 配置全局或单账号并发软上限（1–15，默认 14）、启用/禁用账号，或一键清除冷却态
+$GEM_CLI pool set --max-concurrent 14 --require-independent-egress false --json
 $GEM_CLI pool set <account-a@example.com> --max 14 --enabled true
 $GEM_CLI pool set <account-b@example.com> --max 14 --enabled true
+$GEM_CLI pool clear-cooldown [<account-a@example.com>] --json
 
 # 配置/清空多选并发池白名单 enabledAccounts（默认允许共用已配置出口；可按需加 --require-independent-egress true 启用严格独立出口校验）
 $GEM_CLI pool set --accounts <account-a@example.com>,<account-b@example.com> --json
@@ -195,12 +204,19 @@ $GEM_CLI pool disable --json
 
 ---
 
-## Orca 额度插件（`packages/orca-hachimi-quota`，v0.4.4）
+## Orca 额度插件（`packages/orca-hachimi-quota`，v0.5.0）
 
-单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看账号 5h/7d 额度、纯本地并发池状态及云端跨设备会话/设备摘要，支持：
-- **面板内发起 S256 PKCE 登录**：从 `guard.json` 选择脱敏出口，支持浏览器回调与 `--no-browser` 手动粘贴回调 URL/授权码，支持取消与超时回收；
-- **顶部「单选（单账号）」↔「多选（并发池）」模式切换**：单选模式点击即切换全局活跃账号并关闭并发池；多选模式通过复选框管理 `enabledAccounts` 并发池白名单（**默认允许多个账号共用同一已配置出口**，仅对缺失/无效 `guard.json` 出口拦截，或在用户手动设置 `requireIndependentEgress: true` 时回退为严格独立出口阻断）；
-- **多选完整额度卡片与最小权限**：单选模式仅轮询并展示当前选中 1 个账号的完整额度卡片；多选并发池模式以最多 2 并发限流拉取所有已勾选启用账号的额度，并为每个已勾选账号纵向渲染完整额度卡片（含 5h/周进度条与重置时间、出口标签、本机并发槽位与独立 loading/error 态，未勾选账号不轮询也不渲染卡片），较重的跨设备会话与设备查询仍仅查当前点击「查看跨设备会话」的 1 个账号；状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`（零新增权限）。
+单仓内置 Orca 插件 `local.hachimi-quota`（侧边栏面板 + 状态栏），用于查看账号 5h/7d 额度、纯本地并发池状态及按需查询的云端跨设备会话/设备摘要，并整合日常 CLI 管理能力：
+- **多设备低频防风控刷新**：
+  - 默认自动刷新间隔升级为 **30 分钟**（可选 `15m / 30m / 60m` 或 `0 = 仅手动刷新`，旧默认 `5m` 平滑迁移至 `30m`）并带 **±20% 随机抖动**；
+  - **轻重彻底分离**：后台定时轮询仅调用极轻量 `gem quota`（余额），**绝不后台轮询** `sessions`/`devices`，跨设备会话与设备改为纯按需手动点击查询（仅查选定 1 个账号）；
+  - **多设备自适应降频**：按最近一次按需查询持久化近 24h 活跃设备数，2 台自动降频 `×1.5`（约 45m）、≥3 台降频 `×2.0`（约 60m，上限 90m）；
+  - **多号串行错峰 + 429 指数退避 + 重启防抖**：多选池严格串行拉取且账号间随机错峰 `1.5–3s`；遇 `429` / `RESOURCE_EXHAUSTED` 立即停止批次并指数退避（45m / 60m / 90m）；冷启动秒回本地缓存，若距上次成功刷新不足 `effectiveInterval * 0.5` 自动跳过立即网络请求；每张额度卡片支持**「单独刷新」**。
+- **面板内完整 CLI 管理体验（四个按需折叠抽屉，默认折叠）**：
+  - 顶部模式切换（单选 / 多选并发池，默认允许共用出口）、刷新状态与 `cordis.patch.yml` 硬编码**「备份并注释硬编码」**一键修复；
+  - 紧凑账号管理列表支持**改绑出口**（`gem auth set-egress`）、**重登/续期**（预填邮箱与出口打开 PKCE 登录）与带内联二次确认的**移除账号**（`gem auth remove --yes`）；
+  - 四个折叠抽屉覆盖：1）跨设备会话与设备（按需查询）；2）S256 PKCE 登录（浏览器回调与 `--no-browser`）；3）代理出口管理（`guard.json` 脱敏清单与探测并保存）；4）并发与刷新设置（刷新间隔、1–15 并发上限、一键清冷却与严格独立出口开关）。
+- **零新增权限**：状态栏 `tooltip: ""`，权限保持 `trusted-worker` + `storage:own` + `settings:own`。
 
 `packages/orca-hachimi-quota/src/worker.ts` 优先通过 monorepo 相对路径定位同仓 `packages/gem-runtime/gem/gem-cli.ts`，找不到时依次回退到插件设置 `gemCliPath` 与 `~/Documents/workspace/hachimi-dsh/packages/gem-runtime/gem/gem-cli.ts`，克隆单仓后在 macOS / Windows / Linux 均可开箱运行。
 

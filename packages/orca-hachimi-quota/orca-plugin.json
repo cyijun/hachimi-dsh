@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "hachimi-quota",
   "name": "Janus 额度",
-  "version": "0.4.4",
-  "description": "在 Orca 侧边栏面板和底部状态栏显示 Gemini Janus 额度、纯本地并发池状态及当前查看账号的云端跨设备会话与设备摘要，支持面板内 PKCE 登录、单选/多选并发池切换，并在多选并发池模式下为每个已勾选账号展示完整额度卡片。",
+  "version": "0.5.0",
+  "description": "在 Orca 侧边栏面板和底部状态栏显示 Gemini Janus 额度、纯本地并发池状态与按需查询的跨设备会话/设备摘要；支持默认 30 分钟低频抖动防风控刷新、多设备自适应降频、多号串行错峰、429 退避、单卡刷新，以及面板内 PKCE 登录、账号改绑出口/移除、代理出口探测维护、并发上限/清冷却与硬编码一键修复。",
   "engines": {
     "orca": ">=1.4.300"
   },
@@ -39,11 +39,11 @@
     "settings": [
       {
         "key": "pollIntervalMinutes",
-        "title": "轮询间隔（分钟）",
-        "description": "仅定时轮询当前选中账号的额度，避免触发非活跃账号请求。",
+        "title": "自动刷新间隔（分钟）",
+        "description": "后台仅轮询轻量额度接口（默认 30 分钟，±20% 抖动；0 表示仅手动刷新；支持 0 / 15 / 30 / 60，多设备自动降频最高至 90 分钟）。",
         "type": "integer",
-        "default": 5,
-        "minimum": 1,
+        "default": 30,
+        "minimum": 0,
         "maximum": 60
       },
       {

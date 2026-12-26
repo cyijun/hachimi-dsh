@@ -13,6 +13,7 @@ import {
   readGemAuth,
   removeGemAccount,
   resolveGemAccount,
+  setGemAccountEgress,
   writeActiveAccount,
   type GemAccountSummary,
 } from './gem-auth.ts';
@@ -26,14 +27,19 @@ import {
   type FetchGemQuotaResult,
 } from './gem-client.ts';
 import {
+  clearCooldowns,
   disablePoolMode,
   enablePoolMode,
   evaluatePoolStatus,
   listConfiguredEgresses,
   parseStrictMaxConcurrent,
+  probeConfiguredEgress,
+  probeEgressEndpoint,
   savePoolConfig,
   setPoolAccountConfig,
   setPoolEnabledAccounts,
+  setPoolGlobalSettings,
+  upsertGuardEgress,
   type PoolStatusSnapshot,
 } from './gem-pool.ts';
 
@@ -64,6 +70,9 @@ export interface GemCliDeps {
   fetchQuota?: typeof fetchGemQuota;
   listConversations?: typeof listGemConversations;
   listDevices?: typeof listGemDevices;
+  probeEgress?: typeof probeEgressEndpoint;
+  probeConfiguredEgress?: typeof probeConfiguredEgress;
+  upsertEgress?: typeof upsertGuardEgress;
   promptInput?: (prompt: string) => Promise<string>;
   isTTY?: boolean;
 }
@@ -129,6 +138,9 @@ export async function runGemCli(argv: string[], deps: GemCliDeps = {}): Promise<
   const doFetchQuota = deps.fetchQuota || fetchGemQuota;
   const doListConversations = deps.listConversations || listGemConversations;
   const doListDevices = deps.listDevices || listGemDevices;
+  const doProbeEgress = deps.probeEgress || probeEgressEndpoint;
+  const doProbeConfiguredEgress = deps.probeConfiguredEgress || probeConfiguredEgress;
+  const doUpsertEgress = deps.upsertEgress || upsertGuardEgress;
   const doPrompt = deps.promptInput || defaultConfirmPrompt;
   const isTTY = deps.isTTY !== undefined ? deps.isTTY : Boolean(process.stdin.isTTY);
 
@@ -145,15 +157,22 @@ Usage:
   gem auth list [--with-quota]                         List authenticated accounts & active flag
   gem auth status [--with-quota]                       Alias for auth list
   gem auth use <email>                                 Set default active account
+  gem auth set-egress <email> --egress <id> [--json]   Rebind account egressId (validated against guard.json)
   gem auth remove <email> [--yes]                      Remove stored account credentials
   gem pool status [--json]                             Show concurrency pool mode, leases & egress health
   gem pool enable [--accounts <a,b,...>] [--clear-accounts] [--require-independent-egress true|false] [--json]
                                                        Enable multi-account pool mode (shared egress allowed by default)
   gem pool disable [--json]                            Disable pool mode and return to single-account mode
   gem pool set <email> [--max <1-15>] [--enabled true|false] [--json]
+  gem pool set [--max-concurrent <1-15>] [--require-independent-egress true|false] [--json]
   gem pool set --accounts <a,b,...> | --clear-accounts [--require-independent-egress true|false] [--json]
-                                                       Configure per-account concurrency cap or pool enabledAccounts whitelist
+                                                       Configure concurrency cap, egress policy, or enabledAccounts whitelist
+  gem pool clear-cooldown [<email>] [--json]           Clear cooldown state for one or all accounts
   gem egress list [--json]                             List configured non-sensitive egress exits from guard.json
+  gem egress probe [--egress <id> | --type <http-connect|socks5> --host <ip> --port <n>] [--json]
+                                                       Probe proxy exit IP via local bridge without writing guard.json
+  gem egress upsert --id <id> --type <http-connect|socks5> --host <ip> --port <n> [--region <r>] [--tz <tz>] [--json]
+                                                       Probe real exit IP and atomically upsert guard.json (0600)
   gem quota [--account <email>] [--json]               Fetch live 5h/weekly quota via gRPC
   gem sessions [--account <email>] [--limit <n>] [--max-pages <n>] [--no-active-check] [--json]
                                                        List cross-device cloud conversations & active/recent counts
@@ -250,6 +269,28 @@ Usage:
       writeActiveAccount(root, auth.account);
       stdout(JSON.stringify({ ok: true, activeAccount: auth.account }, null, 2) + '\n');
       return 0;
+    }
+
+    if (sub === 'set-egress') {
+      const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      const egressId = typeof flags.egress === 'string' ? flags.egress.trim() : '';
+      if (!target || !egressId) {
+        stderr('Usage: gem auth set-egress <email> --egress <egressId> [--json]\n');
+        return 2;
+      }
+      try {
+        const res = setGemAccountEgress(root, target, egressId);
+        stdout(JSON.stringify(res, null, 2) + '\n');
+        return 0;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) {
+          stdout(JSON.stringify({ ok: false, error: msg }, null, 2) + '\n');
+        } else {
+          stderr(`${msg}\n`);
+        }
+        return 1;
+      }
     }
 
     if (sub === 'remove') {
@@ -382,11 +423,37 @@ Usage:
       return 0;
     }
 
+    if (sub === 'clear-cooldown') {
+      const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
+      const res = clearCooldowns(root, target || null);
+      if (flags.json) {
+        stdout(JSON.stringify(res, null, 2) + '\n');
+      } else if (res.count === 0) {
+        stdout(target ? `No active cooldown for ${target}.\n` : 'No active cooldowns to clear.\n');
+      } else {
+        stdout(`Cleared cooldown for ${res.cleared.join(', ')}.\n`);
+      }
+      return 0;
+    }
+
     if (sub === 'set') {
       const reqInd = parseBoolFlag(flags['require-independent-egress'], 'require-independent-egress');
       if (reqInd === 'invalid') return 2;
+      const rawMaxFlag = flags['max-concurrent'] !== undefined ? flags['max-concurrent'] : flags.max;
       if (flags['clear-accounts'] || flags.accounts !== undefined) {
         const accountsVal = flags['clear-accounts'] ? null : parseAccountsFlag(flags.accounts);
+        let parsedGlobalMax: number | undefined;
+        if (rawMaxFlag !== undefined) {
+          try {
+            parsedGlobalMax = parseStrictMaxConcurrent(rawMaxFlag);
+          } catch (err) {
+            stderr(`${(err as Error).message}\n`);
+            return 2;
+          }
+        }
+        if (parsedGlobalMax !== undefined) {
+          setPoolGlobalSettings(root, { maxConcurrent: parsedGlobalMax });
+        }
         const res = setPoolEnabledAccounts(root, accountsVal, {
           ...(reqInd !== undefined ? { requireIndependentEgress: reqInd } : {}),
         });
@@ -405,25 +472,42 @@ Usage:
       }
 
       const target = String(pos[2] || (typeof flags.account === 'string' ? flags.account : '')).trim();
-      if (!target && reqInd !== undefined) {
-        const res = savePoolConfig(root, { requireIndependentEgress: reqInd });
+      if (!target && (reqInd !== undefined || rawMaxFlag !== undefined)) {
+        let parsedGlobalMax: number | undefined;
+        if (rawMaxFlag !== undefined) {
+          try {
+            parsedGlobalMax = parseStrictMaxConcurrent(rawMaxFlag);
+          } catch (err) {
+            stderr(`${(err as Error).message}\n`);
+            return 2;
+          }
+        }
+        const res =
+          parsedGlobalMax !== undefined
+            ? setPoolGlobalSettings(root, {
+                maxConcurrent: parsedGlobalMax,
+                ...(reqInd !== undefined ? { requireIndependentEgress: reqInd } : {}),
+              })
+            : savePoolConfig(root, { requireIndependentEgress: reqInd });
         if (flags.json) {
           stdout(JSON.stringify(res, null, 2) + '\n');
         } else if (!res.ok) {
           stderr(`${res.error}\n`);
         } else {
-          stdout(`Updated requireIndependentEgress=${res.status.requireIndependentEgress ? 'true' : 'false'}\n`);
+          stdout(
+            `Updated pool settings: defaultMaxConcurrent=${res.status.defaultMaxConcurrent}, requireIndependentEgress=${res.status.requireIndependentEgress ? 'true' : 'false'}\n`,
+          );
         }
         return res.ok ? 0 : 1;
       }
       if (!target) {
-        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false] | --accounts <a,b,...> | --clear-accounts | --require-independent-egress true|false\n');
+        stderr('Usage: gem pool set <email> [--max <1-15>] [--enabled true|false] | --max-concurrent <1-15> | --accounts <a,b,...> | --clear-accounts | --require-independent-egress true|false\n');
         return 2;
       }
       let maxConcurrent: number | undefined;
-      if (flags.max !== undefined) {
+      if (rawMaxFlag !== undefined) {
         try {
-          maxConcurrent = parseStrictMaxConcurrent(flags.max);
+          maxConcurrent = parseStrictMaxConcurrent(rawMaxFlag);
         } catch (err) {
           stderr(`${(err as Error).message}\n`);
           return 2;
@@ -481,6 +565,103 @@ Usage:
       }
       return 0;
     }
+    if (sub === 'probe') {
+      const targetId = String(
+        (typeof flags.egress === 'string' ? flags.egress : '') ||
+          (typeof flags.id === 'string' ? flags.id : '') ||
+          pos[2] ||
+          '',
+      ).trim();
+      const hasDirectTarget = typeof flags.host === 'string' || flags.port !== undefined;
+      try {
+        if (targetId && !hasDirectTarget) {
+          const res = await doProbeConfiguredEgress(root, targetId);
+          if (flags.json) {
+            stdout(JSON.stringify(res, null, 2) + '\n');
+          } else {
+            stdout(`${res.egressId}  ${res.type}  ${res.host}:${res.port} -> ${res.expectedIp}\n`);
+          }
+          return 0;
+        }
+        const typeRaw = typeof flags.type === 'string' ? flags.type.trim() : '';
+        const hostRaw = typeof flags.host === 'string' ? flags.host.trim() : '';
+        const portRaw = flags.port;
+        if (!typeRaw || !hostRaw || portRaw === undefined) {
+          stderr('Usage: gem egress probe --egress <id> | --type <http-connect|socks5> --host <ipv4> --port <port> [--username <u> --password <p>] [--json]\n');
+          return 2;
+        }
+        const res = await doProbeEgress({
+          type: typeRaw as 'http-connect' | 'socks5',
+          host: hostRaw,
+          port: Number(portRaw),
+          ...(typeof flags.username === 'string' ? { username: flags.username } : {}),
+          ...(typeof flags.password === 'string' ? { password: flags.password } : {}),
+        });
+        if (flags.json) {
+          stdout(JSON.stringify(res, null, 2) + '\n');
+        } else {
+          stdout(`${res.type}  ${res.host}:${res.port} -> ${res.expectedIp}\n`);
+        }
+        return 0;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) {
+          stdout(JSON.stringify({ ok: false, error: msg }, null, 2) + '\n');
+        } else {
+          stderr(`${msg}\n`);
+        }
+        return 1;
+      }
+    }
+
+    if (sub === 'upsert') {
+      const egressId = String(
+        (typeof flags.id === 'string' ? flags.id : '') ||
+          (typeof flags.egress === 'string' ? flags.egress : '') ||
+          pos[2] ||
+          '',
+      ).trim();
+      const typeRaw = typeof flags.type === 'string' ? flags.type.trim() : '';
+      const hostRaw = typeof flags.host === 'string' ? flags.host.trim() : '';
+      const portRaw = flags.port;
+      if (!egressId || !typeRaw || !hostRaw || portRaw === undefined) {
+        stderr('Usage: gem egress upsert --id <egressId> --type <http-connect|socks5> --host <ipv4> --port <port> [--region <region>] [--tz <tz>] [--username <u> --password <p>] [--json]\n');
+        return 2;
+      }
+      try {
+        const res = await doUpsertEgress(root, {
+          egressId,
+          type: typeRaw as 'http-connect' | 'socks5',
+          host: hostRaw,
+          port: Number(portRaw),
+          ...(typeof flags.region === 'string' ? { region: flags.region } : {}),
+          ...(typeof flags.country === 'string' ? { country: flags.country } : {}),
+          ...(typeof flags.tz === 'string' ? { tz: flags.tz } : {}),
+          ...(typeof flags.timezone === 'string' ? { timezone: flags.timezone } : {}),
+          ...(typeof flags.locale === 'string' ? { locale: flags.locale } : {}),
+          ...(typeof flags.label === 'string' ? { label: flags.label } : {}),
+          ...(typeof flags.username === 'string' ? { username: flags.username } : {}),
+          ...(typeof flags.password === 'string' ? { password: flags.password } : {}),
+        });
+        if (flags.json) {
+          stdout(JSON.stringify(res, null, 2) + '\n');
+        } else {
+          stdout(
+            `${res.created ? 'Added' : 'Updated'} egress ${res.egress.egressId} (${res.egress.type} ${res.egress.host}:${res.egress.port} -> ${res.probedIp})\n`,
+          );
+        }
+        return 0;
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (flags.json) {
+          stdout(JSON.stringify({ ok: false, error: msg }, null, 2) + '\n');
+        } else {
+          stderr(`${msg}\n`);
+        }
+        return 1;
+      }
+    }
+
     stderr(`Unknown egress subcommand: ${sub}\n`);
     return 2;
   }

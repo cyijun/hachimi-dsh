@@ -13,7 +13,10 @@ import {
   writeFileSync,
 } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { guardExitIds, loadGuardConfig, loadGuardConfigFor, type GuardConfig } from '../guard-config.ts';
+import { startBridge, type BridgeHandle, type BridgeManifest, type StartBridgeOptions } from '../guard-bridge.ts';
+import { guardConfigPath, guardExitIds, loadGuardConfig, loadGuardConfigFor, type GuardConfig } from '../guard-config.ts';
+import { assertLiteralIpv4 } from '../guard-manifest.ts';
+import { probeIpify } from '../guard-network.ts';
 import { listGemAccounts, readActiveAccount, readGemAuth, type GemAccountSummary } from './gem-auth.ts';
 
 export const POOL_CONFIG_VERSION = 1;
@@ -199,6 +202,57 @@ export interface PoolMutationResult {
   validation?: PoolSelectionValidation;
   account?: PoolAccountStatus;
   status: PoolStatusSnapshot;
+}
+
+export interface ClearCooldownsResult {
+  ok: true;
+  cleared: string[];
+  count: number;
+  status: PoolStatusSnapshot;
+}
+
+export interface ProbeEgressOptions {
+  type: 'http-connect' | 'socks5';
+  host: string;
+  port: number;
+  username?: string;
+  password?: string;
+  timeoutMs?: number;
+  probe?: (bridgePort: number) => Promise<string>;
+  startBridgeFn?: (manifest: BridgeManifest, options?: StartBridgeOptions) => Promise<BridgeHandle>;
+}
+
+export interface ProbeEgressResult {
+  ok: true;
+  type: 'http-connect' | 'socks5';
+  host: string;
+  port: number;
+  expectedIp: string;
+}
+
+export interface UpsertGuardEgressOptions {
+  egressId: string;
+  type: 'http-connect' | 'socks5';
+  host: string;
+  port: number;
+  region?: string;
+  country?: string;
+  tz?: string;
+  timezone?: string;
+  locale?: string;
+  label?: string;
+  username?: string;
+  password?: string;
+  timeoutMs?: number;
+  probe?: (bridgePort: number) => Promise<string>;
+  startBridgeFn?: (manifest: BridgeManifest, options?: StartBridgeOptions) => Promise<BridgeHandle>;
+}
+
+export interface UpsertGuardEgressResult {
+  ok: true;
+  created: boolean;
+  probedIp: string;
+  egress: SafeEgressSummary;
 }
 
 const liveLeaseFiles = new Set<string>();
@@ -483,6 +537,47 @@ export function clearAccountCooldown(root: string, account: string): boolean {
   } catch {
     return false;
   }
+}
+
+export function clearAllAccountCooldowns(root: string): { cleared: string[]; count: number } {
+  const p = accountCooldownsPath(root);
+  if (!existsSync(p)) return { cleared: [], count: 0 };
+  try {
+    const parsed = JSON.parse(readFileSync(p, 'utf8')) as {
+      cooldowns?: Record<string, AccountCooldownRecord>;
+    } | null;
+    const rawMap = parsed?.cooldowns && typeof parsed.cooldowns === 'object' ? parsed.cooldowns : {};
+    const cleared = Object.keys(rawMap).sort((a, b) => a.localeCompare(b));
+    if (cleared.length === 0) return { cleared: [], count: 0 };
+    atomicWriteJson0600(p, { version: POOL_CONFIG_VERSION, cooldowns: {} });
+    return { cleared, count: cleared.length };
+  } catch {
+    return { cleared: [], count: 0 };
+  }
+}
+
+export function clearCooldowns(
+  root: string,
+  account?: string | null,
+  opts: ScanLeasesOptions = {},
+): ClearCooldownsResult {
+  const target = typeof account === 'string' ? account.trim() : '';
+  if (target) {
+    const removed = clearAccountCooldown(root, target);
+    return {
+      ok: true,
+      cleared: removed ? [target] : [],
+      count: removed ? 1 : 0,
+      status: evaluatePoolStatus(root, opts),
+    };
+  }
+  const res = clearAllAccountCooldowns(root);
+  return {
+    ok: true,
+    cleared: res.cleared,
+    count: res.count,
+    status: evaluatePoolStatus(root, opts),
+  };
 }
 
 export function readPoolUsage(root: string): Record<string, number> {
@@ -837,6 +932,298 @@ function resolveAccountEgressForPool(root: string, egressIdRaw: string | null | 
     expectedIp,
     individualError: null,
   };
+}
+
+const VALID_GUARD_EGRESS_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/;
+
+function sanitizeEgressError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err || 'unknown error');
+  return raw
+    .replace(/(["']?(?:password|username|token|secret|auth)["']?\s*[:=]\s*["']?)([^"'\s,}]+)/gi, '$1[REDACTED]')
+    .slice(0, 300);
+}
+
+function readRawGuardDocForEdit(root: string): Record<string, unknown> | null {
+  const file = guardConfigPath(root);
+  if (!existsSync(file)) return null;
+  if (process.platform !== 'win32' && (statSync(file).mode & 0o077) !== 0) {
+    throw new Error('guard.json must be private (chmod 600): ' + file);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(file, 'utf8'));
+  } catch {
+    throw new Error('guard.json is not valid JSON');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('guard.json must contain a JSON object');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+function normalizeEgressType(raw: unknown): 'http-connect' | 'socks5' {
+  const val = String(raw || '').trim().toLowerCase();
+  if (val === 'http-connect' || val === 'socks5') return val;
+  throw new Error(`Invalid egress type "${String(raw)}": expected "http-connect" or "socks5"`);
+}
+
+function normalizeEgressPort(raw: unknown): number {
+  const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid egress port "${String(raw)}": must be an integer between 1 and 65535`);
+  }
+  return n;
+}
+
+/**
+ * Probe an upstream proxy endpoint through a temporary loopback bridge (startBridge + probeIpify)
+ * and return its verified literal IPv4 exit IP. Never returns credentials.
+ */
+export async function probeEgressEndpoint(opts: ProbeEgressOptions): Promise<ProbeEgressResult> {
+  const type = normalizeEgressType(opts.type);
+  const host = assertLiteralIpv4(String(opts.host || '').trim(), 'host');
+  const port = normalizeEgressPort(opts.port);
+  const username = typeof opts.username === 'string' ? opts.username : '';
+  const password = typeof opts.password === 'string' ? opts.password : '';
+  if (type === 'socks5' && (!username || !password)) {
+    throw new Error('socks5 egress requires non-empty username and password');
+  }
+  const bridgeStarter = opts.startBridgeFn ?? startBridge;
+  const probeFn = opts.probe ?? ((bridgePort: number) => probeIpify(bridgePort, opts.timeoutMs ?? 15_000));
+
+  let bridge: BridgeHandle | null = null;
+  try {
+    bridge = await bridgeStarter({
+      egress: {
+        transport: type,
+        host,
+        port,
+        ...(type === 'socks5' ? { username, password } : {}),
+      },
+    });
+    const rawIp = await probeFn(bridge.port);
+    const expectedIp = assertLiteralIpv4(String(rawIp || '').trim(), 'expectedIp');
+    return {
+      ok: true,
+      type,
+      host,
+      port,
+      expectedIp,
+    };
+  } catch (err) {
+    throw new Error(`Egress probe failed for ${type} ${host}:${port}: ${sanitizeEgressError(err)}`);
+  } finally {
+    if (bridge) {
+      try {
+        await bridge.close();
+      } catch {}
+    }
+  }
+}
+
+/**
+ * Probe an existing configured exit in `<root>/private/guard.json` by egressId.
+ * Never returns any proxy credentials.
+ */
+export async function probeConfiguredEgress(
+  root: string,
+  egressId: string,
+  opts: {
+    timeoutMs?: number;
+    probe?: (bridgePort: number) => Promise<string>;
+    startBridgeFn?: (manifest: BridgeManifest, options?: StartBridgeOptions) => Promise<BridgeHandle>;
+  } = {},
+): Promise<ProbeEgressResult & { egressId: string }> {
+  const id = String(egressId || '').trim();
+  if (!id) throw new Error('egressId is required');
+  const cfg = loadGuardConfigFor(root, id);
+  if (!cfg) throw new Error(`Egress "${id}" not found in guard.json`);
+  const res = await probeEgressEndpoint({
+    type: cfg.egress.transport === 'http-connect' ? 'http-connect' : 'socks5',
+    host: cfg.egress.host,
+    port: cfg.egress.port,
+    username: cfg.egress.username,
+    password: cfg.egress.password,
+    timeoutMs: opts.timeoutMs,
+    probe: opts.probe,
+    startBridgeFn: opts.startBridgeFn,
+  });
+  return { ...res, egressId: cfg.egress.id };
+}
+
+/**
+ * Add or update a proxy exit entry in `<root>/private/guard.json` (0600 atomic write).
+ * Probes the real exit IP via startBridge + probeIpify first; refuses to write if probing fails.
+ * Preserves all existing entries, rateLimit, probeAuth, and existing credentials on untouched or updated entries.
+ * Returned payload NEVER includes any username, password, probeAuth, or rateLimit secrets.
+ */
+export async function upsertGuardEgress(
+  root: string,
+  opts: UpsertGuardEgressOptions,
+): Promise<UpsertGuardEgressResult> {
+  const egressId = String(opts.egressId || '').trim();
+  if (!egressId || !VALID_GUARD_EGRESS_ID_RE.test(egressId)) {
+    throw new Error(`Invalid egressId "${String(opts.egressId || '')}": use 1-64 characters [a-zA-Z0-9._-]`);
+  }
+  const type = normalizeEgressType(opts.type);
+  const host = assertLiteralIpv4(String(opts.host || '').trim(), 'host');
+  const port = normalizeEgressPort(opts.port);
+
+  const existingDoc = readRawGuardDocForEdit(root);
+  const isTopLevelTarget = Boolean(existingDoc && existingDoc.egressId === egressId);
+  const existingExits =
+    existingDoc && existingDoc.exits && typeof existingDoc.exits === 'object' && !Array.isArray(existingDoc.exits)
+      ? (existingDoc.exits as Record<string, Record<string, unknown>>)
+      : {};
+  const existingEntry: Record<string, unknown> = isTopLevelTarget
+    ? (existingDoc as Record<string, unknown>)
+    : existingExits[egressId] && typeof existingExits[egressId] === 'object'
+      ? existingExits[egressId]
+      : {};
+  const existed = Boolean(
+    isTopLevelTarget || (existingExits[egressId] && typeof existingExits[egressId] === 'object'),
+  );
+
+  // Preserve existing credentials when caller omits them on update.
+  const effectiveUsername =
+    typeof opts.username === 'string' && opts.username.length > 0
+      ? opts.username
+      : typeof existingEntry.username === 'string'
+        ? existingEntry.username
+        : '';
+  const effectivePassword =
+    typeof opts.password === 'string' && opts.password.length > 0
+      ? opts.password
+      : typeof existingEntry.password === 'string'
+        ? existingEntry.password
+        : '';
+
+  if (type === 'socks5' && (!effectiveUsername || !effectivePassword)) {
+    throw new Error(`socks5 egress "${egressId}" requires username and password`);
+  }
+
+  // Probe BEFORE modifying guard.json — fail closed if unreachable!
+  const probeRes = await probeEgressEndpoint({
+    type,
+    host,
+    port,
+    username: effectiveUsername,
+    password: effectivePassword,
+    timeoutMs: opts.timeoutMs,
+    probe: opts.probe,
+    startBridgeFn: opts.startBridgeFn,
+  });
+
+  const rawRegion = String(opts.region ?? opts.country ?? existingEntry.country ?? '').trim();
+  const country = rawRegion || 'UN';
+  const label =
+    String(opts.label ?? '').trim() ||
+    (rawRegion ? rawRegion : typeof existingEntry.label === 'string' && existingEntry.label.trim() ? existingEntry.label.trim() : egressId);
+  const timezone =
+    String(opts.tz ?? opts.timezone ?? '').trim() ||
+    (typeof existingEntry.timezone === 'string' && existingEntry.timezone.trim() ? existingEntry.timezone.trim() : 'UTC');
+  const locale =
+    String(opts.locale ?? '').trim() ||
+    (typeof existingEntry.locale === 'string' && existingEntry.locale.trim() ? existingEntry.locale.trim() : 'en-US');
+
+  const buildEntryFields = (base: Record<string, unknown>): Record<string, unknown> => {
+    const next: Record<string, unknown> = {
+      ...base,
+      transport: type,
+      host,
+      port,
+      expectedIp: probeRes.expectedIp,
+      locale,
+      timezone,
+      country,
+      label,
+    };
+    if (effectiveUsername) {
+      next.username = effectiveUsername;
+    }
+    if (effectivePassword) {
+      next.password = effectivePassword;
+    }
+    return next;
+  };
+
+  let nextDoc: Record<string, unknown>;
+  if (!existingDoc || typeof existingDoc.egressId !== 'string' || !existingDoc.egressId.trim()) {
+    nextDoc = {
+      ...(existingDoc || {}),
+      egressId,
+      ...buildEntryFields(existingDoc || {}),
+    };
+  } else if (isTopLevelTarget) {
+    nextDoc = {
+      ...buildEntryFields(existingDoc),
+      egressId,
+    };
+    // Ensure exits and rateLimit are preserved untouched.
+    if (existingDoc.exits !== undefined) nextDoc.exits = existingDoc.exits;
+    if (existingDoc.rateLimit !== undefined) nextDoc.rateLimit = existingDoc.rateLimit;
+  } else {
+    const nextExits: Record<string, unknown> = {
+      ...existingExits,
+      [egressId]: buildEntryFields(existingEntry),
+    };
+    nextDoc = {
+      ...existingDoc,
+      exits: nextExits,
+    };
+  }
+
+  atomicWriteJson0600(guardConfigPath(root), nextDoc);
+
+  const safeList = listConfiguredEgresses(root);
+  const safeEgress = safeList.find((e) => e.egressId === egressId) ?? {
+    egressId,
+    type,
+    host,
+    port,
+    expectedIp: probeRes.expectedIp,
+    label,
+    country,
+    region: country !== 'UN' ? country : label,
+    locale,
+    tz: timezone,
+    isDefault: Boolean(nextDoc.egressId === egressId),
+  };
+
+  return {
+    ok: true,
+    created: !existed,
+    probedIp: probeRes.expectedIp,
+    egress: safeEgress,
+  };
+}
+
+/**
+ * Update global concurrency pool settings (`defaultMaxConcurrent` and/or `requireIndependentEgress`).
+ * When `maxConcurrent` is set globally, all accounts inherit the updated cap unless overridden later.
+ */
+export function setPoolGlobalSettings(
+  root: string,
+  opts: {
+    maxConcurrent?: number;
+    requireIndependentEgress?: boolean;
+  } & ScanLeasesOptions = {},
+): PoolMutationResult {
+  const current = readPoolConfig(root);
+  const patch: Partial<AccountPoolConfig> = {};
+  if (opts.maxConcurrent !== undefined) {
+    const parsedMax = parseStrictMaxConcurrent(opts.maxConcurrent);
+    patch.defaultMaxConcurrent = parsedMax;
+    const nextAccounts: Record<string, PoolAccountConfig> = {};
+    for (const [email, cfg] of Object.entries(current.accounts)) {
+      nextAccounts[email] = { enabled: cfg.enabled };
+    }
+    patch.accounts = nextAccounts;
+  }
+  if (opts.requireIndependentEgress !== undefined) {
+    patch.requireIndependentEgress = Boolean(opts.requireIndependentEgress);
+  }
+  return savePoolConfig(root, patch, opts);
 }
 
 /**

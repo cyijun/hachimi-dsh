@@ -6,6 +6,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readdirSync,
+  readFileSync,
   rmSync,
   statSync,
   writeFileSync,
@@ -19,13 +20,18 @@ import {
   accountPoolConfigPath,
   acquirePoolLease,
   clearAccountCooldown,
+  clearAllAccountCooldowns,
+  clearCooldowns,
   disablePoolMode,
   enablePoolMode,
   evaluatePoolStatus,
   isJanusConcurrencyLimitError,
   listConfiguredEgresses,
   POOL_DEFAULT_MAX_CONCURRENT,
+  probeConfiguredEgress,
+  probeEgressEndpoint,
   readAccountCooldowns,
+  readGemAuth,
   readPoolConfig,
   recordPoolAccountUsed,
   savePoolConfig,
@@ -33,13 +39,18 @@ import {
   scanAllLeases,
   selectPoolAccount,
   setAccountCooldown,
+  setGemAccountEgress,
   setPoolAccountConfig,
   setPoolEnabledAccounts,
+  setPoolGlobalSettings,
+  upsertGuardEgress,
   validatePoolSelection,
   writeActiveAccount,
   writeGemAuth,
   writePoolConfig,
 } from '../../packages/gem-runtime/index.ts';
+import * as gemPoolMjs from '../../packages/gem-runtime/gem/gem-pool.mjs';
+import * as gemAuthMjs from '../../packages/gem-runtime/gem/gem-auth.mjs';
 import { runGemCli } from '../../packages/gem-runtime/gem/gem-cli.ts';
 
 function writeGuard(root, doc) {
@@ -810,6 +821,332 @@ describe('gem-pool.ts: config, lease ledger, zombie reaper, independent egress, 
       ]) {
         assert.equal(combined.includes(secret), false, `Must never leak ${secret}`);
       }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('upsertGuardEgress and gem egress upsert/probe preserve existing exits & secrets, refuse write on probe failure, and strip credentials from output', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gem-egress-upsert-'));
+    const guardPath = join(root, 'private', 'guard.json');
+    const mockStartBridge = async () => ({
+      host: '127.0.0.1',
+      port: 19999,
+      upstreamHost: '198.51.100.1',
+      upstreamPort: 1080,
+      block() {},
+      dropAll() {},
+      async close() {},
+    });
+
+    try {
+      // Seed an existing guard.json with sensitive credentials, probeAuth, and rateLimit
+      writeGuard(root, {
+        egressId: 'jp-primary',
+        transport: 'socks5',
+        host: '198.51.100.10',
+        port: 1080,
+        expectedIp: '203.0.113.10',
+        username: 'KEEP_PRIMARY_USER',
+        password: 'KEEP_PRIMARY_PASSWORD',
+        probeAuth: { username: 'KEEP_PROBE_USER', password: 'KEEP_PROBE_PASSWORD' },
+        rateLimit: {
+          host: '198.51.100.99',
+          port: 443,
+          servername: 'rl.example.com',
+          token: 'KEEP_RL_TOKEN',
+          ca: 'KEEP_RL_CA',
+        },
+        locale: 'ja-JP',
+        timezone: 'Asia/Tokyo',
+        country: 'JP',
+        label: 'JP Primary',
+        exits: {
+          'us-existing': {
+            transport: 'socks5',
+            host: '198.51.100.20',
+            port: 1081,
+            expectedIp: '203.0.113.20',
+            username: 'KEEP_US_USER',
+            password: 'KEEP_US_PASSWORD',
+            locale: 'en-US',
+            timezone: 'America/Los_Angeles',
+            country: 'US',
+            label: 'US Existing',
+          },
+        },
+      });
+      const beforeRaw = readFileSync(guardPath, 'utf8');
+
+      // 1. Probe failure MUST refuse to write guard.json
+      await assert.rejects(
+        () =>
+          upsertGuardEgress(root, {
+            egressId: 'sg-bad',
+            type: 'http-connect',
+            host: '198.51.100.30',
+            port: 8080,
+            startBridgeFn: mockStartBridge,
+            probe: async () => {
+              throw new Error('connect ECONNREFUSED');
+            },
+          }),
+        /Egress probe failed/i,
+      );
+      assert.equal(readFileSync(guardPath, 'utf8'), beforeRaw, 'guard.json must remain untouched on probe failure');
+
+      // 2. Successful upsert of a new http-connect exit writes 0600 atomically, preserves everything else, and sanitizes return
+      const added = await upsertGuardEgress(root, {
+        egressId: 'sg-new',
+        type: 'http-connect',
+        host: '198.51.100.31',
+        port: 8888,
+        region: 'SG',
+        tz: 'Asia/Singapore',
+        startBridgeFn: mockStartBridge,
+        probe: async () => '203.0.113.31',
+      });
+      assert.equal(added.ok, true);
+      assert.equal(added.created, true);
+      assert.equal(added.probedIp, '203.0.113.31');
+      assert.equal(added.egress.egressId, 'sg-new');
+      assert.equal(added.egress.expectedIp, '203.0.113.31');
+      assert.equal(added.egress.country, 'SG');
+      assert.equal(added.egress.tz, 'Asia/Singapore');
+      if (process.platform !== 'win32') {
+        assert.equal(statSync(guardPath).mode & 0o777, 0o600);
+      }
+
+      // 3. Updating existing socks5 exit without passing username/password preserves its credentials & probeAuth
+      const updated = await upsertGuardEgress(root, {
+        egressId: 'jp-primary',
+        type: 'socks5',
+        host: '198.51.100.12',
+        port: 1082,
+        region: 'JP',
+        tz: 'Asia/Tokyo',
+        startBridgeFn: mockStartBridge,
+        probe: async () => '203.0.113.12',
+      });
+      assert.equal(updated.ok, true);
+      assert.equal(updated.created, false);
+      assert.equal(updated.probedIp, '203.0.113.12');
+
+      const savedDoc = JSON.parse(readFileSync(guardPath, 'utf8'));
+      assert.equal(savedDoc.username, 'KEEP_PRIMARY_USER');
+      assert.equal(savedDoc.password, 'KEEP_PRIMARY_PASSWORD');
+      assert.deepEqual(savedDoc.probeAuth, { username: 'KEEP_PROBE_USER', password: 'KEEP_PROBE_PASSWORD' });
+      assert.equal(savedDoc.rateLimit.token, 'KEEP_RL_TOKEN');
+      assert.equal(savedDoc.exits['us-existing'].password, 'KEEP_US_PASSWORD');
+      assert.equal(savedDoc.exits['sg-new'].expectedIp, '203.0.113.31');
+
+      // 4. CLI `gem egress upsert` and `gem egress probe` never leak secrets
+      let out = '';
+      let err = '';
+      const upsertCode = await runGemCli(
+        [
+          'egress',
+          'upsert',
+          '--id',
+          'de-cli',
+          '--type',
+          'http-connect',
+          '--host',
+          '198.51.100.40',
+          '--port',
+          '9000',
+          '--region',
+          'DE',
+          '--tz',
+          'Europe/Berlin',
+          '--json',
+          '--root',
+          root,
+        ],
+        {
+          stdout: (s) => { out += s; },
+          stderr: (s) => { err += s; },
+          upsertEgress: (r, opts) =>
+            upsertGuardEgress(r, { ...opts, startBridgeFn: mockStartBridge, probe: async () => '203.0.113.40' }),
+        },
+      );
+      assert.equal(upsertCode, 0, err);
+      const cliUpsertJson = JSON.parse(out);
+      assert.equal(cliUpsertJson.ok, true);
+      assert.equal(cliUpsertJson.egress.egressId, 'de-cli');
+      assert.equal(cliUpsertJson.probedIp, '203.0.113.40');
+
+      const probeRes = await probeConfiguredEgress(root, 'jp-primary', {
+        startBridgeFn: mockStartBridge,
+        probe: async () => '203.0.113.12',
+      });
+      assert.equal(probeRes.expectedIp, '203.0.113.12');
+
+      let probeOut = '';
+      const probeCliCode = await runGemCli(['egress', 'probe', '--egress', 'de-cli', '--json', '--root', root], {
+        stdout: (s) => { probeOut += s; },
+        stderr: () => {},
+        probeConfiguredEgress: (r, id) =>
+          probeConfiguredEgress(r, id, { startBridgeFn: mockStartBridge, probe: async () => '203.0.113.40' }),
+      });
+      assert.equal(probeCliCode, 0);
+      assert.equal(JSON.parse(probeOut).expectedIp, '203.0.113.40');
+
+      const allReturned = JSON.stringify({ added, updated, cliUpsertJson, probeRes, probeOut });
+      for (const secret of [
+        'KEEP_PRIMARY_USER',
+        'KEEP_PRIMARY_PASSWORD',
+        'KEEP_PROBE_USER',
+        'KEEP_PROBE_PASSWORD',
+        'KEEP_RL_TOKEN',
+        'KEEP_RL_CA',
+        'KEEP_US_USER',
+        'KEEP_US_PASSWORD',
+      ]) {
+        assert.equal(allReturned.includes(secret), false, `Must never leak ${secret}`);
+      }
+
+      // Check .mjs shim parity
+      assert.equal(typeof gemPoolMjs.upsertGuardEgress, 'function');
+      assert.equal(typeof gemPoolMjs.probeEgressEndpoint, 'function');
+      assert.equal(typeof gemPoolMjs.clearCooldowns, 'function');
+      assert.equal(typeof gemPoolMjs.setPoolGlobalSettings, 'function');
+      assert.equal(typeof gemAuthMjs.setGemAccountEgress, 'function');
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('setGemAccountEgress and gem auth set-egress reject missing egress/account, preserve tokens & deviceId, and never echo secrets', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gem-auth-set-egress-'));
+    try {
+      writeGuard(root, makeStandardGuard());
+      writeGemAuth(root, 'alice@example.com', {
+        account: 'alice@example.com',
+        egressId: 'eg-a',
+        deviceId: 'dev-keep-123',
+        clientInstanceId: 'inst-keep-456',
+        access_token: 'SECRET_ACCESS_TOKEN_DO_NOT_LEAK',
+        refresh_token: 'SECRET_REFRESH_TOKEN_DO_NOT_LEAK',
+        tosAccepted: true,
+        expires_at: 1_900_000_000_000,
+      });
+
+      // Missing egressId rejected
+      assert.throws(() => setGemAccountEgress(root, 'alice@example.com', 'nonexistent-egress'), /not configured/i);
+      // Missing account rejected
+      assert.throws(() => setGemAccountEgress(root, 'ghost@example.com', 'eg-b'), /Account not found/i);
+
+      // CLI rejection for nonexistent egress
+      let badOut = '';
+      const badCode = await runGemCli(
+        ['auth', 'set-egress', 'alice@example.com', '--egress', 'missing-exit', '--json', '--root', root],
+        { stdout: (s) => { badOut += s; }, stderr: () => {} },
+      );
+      assert.equal(badCode, 1);
+      assert.equal(JSON.parse(badOut).ok, false);
+
+      // Valid CLI rebind
+      let okOut = '';
+      let okErr = '';
+      const okCode = await runGemCli(
+        ['auth', 'set-egress', 'alice@example.com', '--egress', 'eg-b', '--json', '--root', root],
+        { stdout: (s) => { okOut += s; }, stderr: (s) => { okErr += s; } },
+      );
+      assert.equal(okCode, 0, okErr);
+      const parsed = JSON.parse(okOut);
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.account, 'alice@example.com');
+      assert.equal(parsed.previousEgressId, 'eg-a');
+      assert.equal(parsed.egressId, 'eg-b');
+
+      // Output MUST NOT contain tokens
+      assert.equal(okOut.includes('SECRET_ACCESS_TOKEN_DO_NOT_LEAK'), false);
+      assert.equal(okOut.includes('SECRET_REFRESH_TOKEN_DO_NOT_LEAK'), false);
+
+      // Disk auth.json preserves all token & device fields with 0600 permissions
+      const after = readGemAuth(root, 'alice@example.com');
+      assert.equal(after.egressId, 'eg-b');
+      assert.equal(after.access_token, 'SECRET_ACCESS_TOKEN_DO_NOT_LEAK');
+      assert.equal(after.refresh_token, 'SECRET_REFRESH_TOKEN_DO_NOT_LEAK');
+      assert.equal(after.deviceId, 'dev-keep-123');
+      assert.equal(after.clientInstanceId, 'inst-keep-456');
+      assert.equal(after.tosAccepted, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('gem pool set --max-concurrent validates 1..15, preserves requireIndependentEgress=false default, and gem pool clear-cooldown clears single or all cooldowns', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'gem-pool-max-cd-'));
+    const run = async (args) => {
+      let out = '';
+      let err = '';
+      const code = await runGemCli([...args, '--root', root], {
+        stdout: (s) => { out += s; },
+        stderr: (s) => { err += s; },
+      });
+      return { code, out, err };
+    };
+    try {
+      writeGuard(root, makeStandardGuard());
+      writeTestAuth(root, 'a@example.com', 'eg-a');
+      writeTestAuth(root, 'b@example.com', 'eg-b');
+      writeActiveAccount(root, 'a@example.com');
+
+      // Invalid max-concurrent bounds rejected
+      assert.equal((await run(['pool', 'set', '--max-concurrent', '0', '--json'])).code, 2);
+      assert.equal((await run(['pool', 'set', '--max-concurrent', '16', '--json'])).code, 2);
+      assert.equal((await run(['pool', 'set', '--max-concurrent', 'abc', '--json'])).code, 2);
+
+      // Valid max-concurrent=8 updates defaultMaxConcurrent and effective capacities, keeping requireIndependentEgress=false
+      const setRes = await run(['pool', 'set', '--max-concurrent', '8', '--json']);
+      assert.equal(setRes.code, 0, setRes.err);
+      const setJson = JSON.parse(setRes.out);
+      assert.equal(setJson.ok, true);
+      assert.equal(setJson.status.defaultMaxConcurrent, 8);
+      assert.equal(setJson.status.requireIndependentEgress, false);
+      assert.equal(setJson.status.totalCapacity, 16);
+      assert.equal(setJson.status.accounts.every((a) => a.maxConcurrent === 8), true);
+
+      // Global helper also validates 1..15 and supports toggling requireIndependentEgress
+      assert.throws(() => setPoolGlobalSettings(root, { maxConcurrent: 0 }), /between 1 and 15/i);
+      assert.throws(() => setPoolGlobalSettings(root, { maxConcurrent: 16 }), /between 1 and 15/i);
+      const toggleRes = await run(['pool', 'set', '--max-concurrent', '12', '--require-independent-egress', 'true', '--json']);
+      assert.equal(toggleRes.code, 0);
+      assert.equal(JSON.parse(toggleRes.out).status.requireIndependentEgress, true);
+      assert.equal(JSON.parse(toggleRes.out).status.defaultMaxConcurrent, 12);
+      assert.equal((await run(['pool', 'set', '--require-independent-egress', 'false', '--json'])).code, 0);
+      assert.equal(readPoolConfig(root).requireIndependentEgress, false);
+
+      // Cooldown clearing (single and all)
+      const nowMs = Date.now();
+      setAccountCooldown(root, 'a@example.com', { durationMs: 60_000, reason: '429', now: nowMs });
+      setAccountCooldown(root, 'b@example.com', { durationMs: 60_000, reason: 'RESOURCE_EXHAUSTED', now: nowMs });
+
+      const statusBefore = JSON.parse((await run(['pool', 'status', '--json'])).out);
+      assert.ok(statusBefore.accounts.find((x) => x.account === 'a@example.com').cooldownRemainingMs > 0);
+      assert.ok(statusBefore.accounts.find((x) => x.account === 'b@example.com').cooldownRemainingMs > 0);
+
+      // Clear single account cooldown
+      const clearOne = await run(['pool', 'clear-cooldown', 'a@example.com', '--json']);
+      assert.equal(clearOne.code, 0);
+      const clearOneJson = JSON.parse(clearOne.out);
+      assert.equal(clearOneJson.ok, true);
+      assert.deepEqual(clearOneJson.cleared, ['a@example.com']);
+      assert.equal(clearOneJson.status.accounts.find((x) => x.account === 'a@example.com').cooldownRemainingMs, 0);
+      assert.ok(clearOneJson.status.accounts.find((x) => x.account === 'b@example.com').cooldownRemainingMs > 0);
+
+      // Clear all remaining cooldowns
+      setAccountCooldown(root, 'a@example.com', { durationMs: 60_000, reason: '429', now: nowMs });
+      const clearAll = await run(['pool', 'clear-cooldown', '--json']);
+      assert.equal(clearAll.code, 0);
+      const clearAllJson = JSON.parse(clearAll.out);
+      assert.equal(clearAllJson.ok, true);
+      assert.deepEqual(clearAllJson.cleared, ['a@example.com', 'b@example.com']);
+      assert.equal(clearAllJson.status.accounts.every((x) => x.cooldownRemainingMs === 0), true);
+      assert.deepEqual(clearAllAccountCooldowns(root), { cleared: [], count: 0 });
+      assert.equal(clearCooldowns(root).count, 0);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

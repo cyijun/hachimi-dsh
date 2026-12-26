@@ -119,6 +119,14 @@ export interface CloudDeviceInfo {
   toolDeclCount: number
 }
 
+export interface CloudSessionSummary {
+  cid: string
+  title: string
+  status: string
+  updatedAtMs: number
+  deviceHost: string | null
+}
+
 export interface CloudActivitySnapshot {
   account: string
   fetchedAtMs: number
@@ -130,11 +138,32 @@ export interface CloudActivitySnapshot {
   activeCount: number | null
   activeCheckMethod: string | null
   recentActiveCount: number | null
+  sessions: CloudSessionSummary[]
   sessionsError: string | null
   devicesOk: boolean
   deviceCount: number | null
+  activeDeviceCount24h: number
   devices: CloudDeviceInfo[]
   devicesError: string | null
+}
+
+export interface RefreshPolicyState {
+  /** Base interval configured by user: 0 (manual only) or 15 / 30 / 60 minutes. */
+  baseIntervalMinutes: number
+  /** Actual effective interval after multi-device throttling (0 if manual only, capped at 90m). */
+  effectiveIntervalMinutes: number
+  /** Persisted 24h active device count driving multi-device throttling. */
+  activeDeviceCount: number
+  /** True when activeDeviceCount >= 2 and automatic refresh is enabled. */
+  multiDeviceThrottled: boolean
+  /** Consecutive 429 / RESOURCE_EXHAUSTED / rate-limit responses. */
+  consecutiveRateLimits: number
+  /** Epoch ms until which automatic polling backs off after rate-limit errors. */
+  backoffUntilMs: number | null
+  /** Last successful lightweight quota refresh timestamp (ms). */
+  lastSuccessAtMs: number | null
+  /** Next scheduled automatic jittered refresh timestamp (ms), or null if manual only. */
+  nextRefreshAtMs: number | null
 }
 
 export interface CordisHardcodeWarning {
@@ -161,6 +190,17 @@ export interface LoginFlowState {
   error: string | null
 }
 
+export interface EgressUpsertInput {
+  egressId: string
+  type: 'http-connect' | 'socks5'
+  host: string
+  port: number
+  region?: string
+  tz?: string
+  username?: string
+  password?: string
+}
+
 export interface QuotaState {
   selectedAccount: string | null
   activeAccount: string | null
@@ -178,36 +218,65 @@ export interface QuotaState {
   snapshot: AccountQuotaSnapshot | null
   /** Per-account balance summary (5h/7d remaining %, resetsAt, ok/loading/error, updatedAt). */
   quotaByAccount: Record<string, AccountQuotaSummary>
-  /** Last known snapshots by account email, purely for display; never polled in background. */
+  /** Last known snapshots by account email, purely for display and restart debounce. */
   cacheByAccount: Record<string, AccountQuotaSnapshot>
-  /** Cloud cross-device sessions & devices summary for the currently inspected account only. */
+  /** On-demand cross-device sessions & devices summary for the inspected account (NEVER polled in background). */
   cloudActivity: CloudActivitySnapshot | null
-  /** Cached cloud activity by account email, purely for display; never polled in background. */
+  /** Cached on-demand cloud activity by account email (NEVER polled in background). */
   cloudCacheByAccount: Record<string, CloudActivitySnapshot>
+  /** Persisted 24h active device count by account email, used for multi-device adaptive throttling. */
+  activeDeviceCountByAccount: Record<string, number>
+  /** Account currently executing an on-demand cloud sessions/devices query, if any. */
+  cloudQueryingAccount: string | null
   /** Purely local concurrency & pool status scanned from disk (zero network requests). */
   pool: PoolStatusSnapshot | null
+  /** Low-frequency anti-risk refresh policy & schedule telemetry. */
+  refreshPolicy: RefreshPolicyState
   refreshing: boolean
   switchingTo: string | null
+  busyAction: string | null
   pollIntervalMinutes: number
   lastError: string | null
+  lastNotice: string | null
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Returns the current account list, mode, pool status, login flow, and latest snapshot. */
+    /** Returns the current account list, mode, pool status, refresh policy, login flow, and cached snapshots. */
     'quota.getState': { output: QuotaState }
-    /** Polls quota & cloud activity ONLY for the currently inspected single account, plus local pool scan. */
+    /** Refreshes lightweight quota ONLY (serially with stagger in pool mode); NEVER calls sessions/devices. */
     'quota.refresh': { output: QuotaState }
+    /** Refreshes lightweight quota for a SINGLE account only; NEVER triggers full-pool or sessions/devices. */
+    'quota.refreshAccount': { input: { account: string }; output: QuotaState }
+    /** On-demand query of cross-device sessions & desktop devices for ONE account; updates multi-device throttle count. */
+    'cloud.query': { input?: { account?: string }; output: QuotaState }
     /** Re-reads configured accounts, egresses, & local concurrency state from disk with ZERO network requests. */
     'account.reload': { output: QuotaState }
     /** Legacy alias of mode.setSingleAccount. */
     'account.select': { input: { account: string }; output: QuotaState }
-    /** Switches to single-account mode (`gem auth use` + `gem pool disable`) and polls ONLY that account. */
+    /** Switches to single-account mode (`gem auth use` + `gem pool disable`) and refreshes lightweight quota for that account. */
     'mode.setSingleAccount': { input: { account: string }; output: QuotaState }
-    /** Switches to or updates multi-account pool mode (`gem pool enable --accounts ...`); ZERO network calls. */
+    /** Switches to or updates multi-account pool mode (`gem pool enable --accounts ...`). */
     'mode.setPoolMode': { input: { enabledAccounts: string[] }; output: QuotaState }
-    /** Changes ONLY the single inspected/polled account in the panel without modifying pool selection. */
+    /** Changes ONLY the single inspected account in the panel without modifying pool selection or triggering heavy cloud RPCs. */
     'account.inspect': { input: { account: string }; output: QuotaState }
+    /** Rebinds an account's egressId (`gem auth set-egress`) and reloads local metadata. */
+    'account.setEgress': { input: { account: string; egressId: string }; output: QuotaState }
+    /** Removes an authenticated account (`gem auth remove <email> --yes`) and reloads local metadata. */
+    'account.remove': { input: { account: string }; output: QuotaState }
+    /** Probes real exit IP and atomically upserts a proxy exit in guard.json (`gem egress upsert`). */
+    'egress.upsert': { input: EgressUpsertInput; output: QuotaState }
+    /** Updates concurrency pool global maxConcurrent (1..15) and/or requireIndependentEgress (`gem pool set`). */
+    'pool.updateSettings': {
+      input: { maxConcurrent?: number; requireIndependentEgress?: boolean }
+      output: QuotaState
+    }
+    /** Clears cooldown state for one or all accounts (`gem pool clear-cooldown`). */
+    'pool.clearCooldown': { input?: { account?: string }; output: QuotaState }
+    /** Updates automatic refresh interval setting (0 = manual only, or 15 / 30 / 60 minutes). */
+    'settings.setPollInterval': { input: { pollIntervalMinutes: number }; output: QuotaState }
+    /** Ensures active-account.json is set, backs up cordis.patch.yml, and comments out hardcoded account/egressId lines. */
+    'cordis.fixHardcode': { output: QuotaState }
     /** Starts a background S256 PKCE login subprocess (`gem auth login`). */
     'login.start': {
       input: { account: string; egressId: string; noBrowser?: boolean }

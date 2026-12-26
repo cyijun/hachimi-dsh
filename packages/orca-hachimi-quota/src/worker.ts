@@ -1,11 +1,16 @@
 // Orca plugin worker for Gemini Janus (hachimi-dsh) quota monitoring, pure-local concurrency pool,
-// single/multi-account switching, and panel-initiated S256 PKCE login.
-// Invariant: background polling and manual refresh ONLY query the single currently inspected account.
-// Local concurrency & pool status (`gem pool status --json`) is purely local disk scanning with ZERO network requests.
+// low-frequency anti-risk refresh scheduling, on-demand cross-device cloud queries, and CLI management.
+// Invariants:
+//  - Background timers & quota refreshes ONLY call lightweight `gem quota` (NEVER `sessions`/`devices`).
+//  - Multi-account pool quota refreshes run strictly serially with random inter-account stagger.
+//  - Cross-device sessions/devices queries run ONLY when explicitly requested by the user (`cloud.query`).
+//  - Local concurrency & pool status (`gem pool status --json`) is purely local disk scanning (ZERO network).
+//  - Secrets (tokens, passwords, proxy auth) are NEVER stored in plugin storage or emitted to the panel.
 import { execFile, spawn } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { randomBytes } from 'node:crypto'
+import { chmodSync, copyFileSync, existsSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import type { OrcaWorkerApi } from 'orca/worker'
 import type {
@@ -15,8 +20,10 @@ import type {
   AccountQuotaSummary,
   CloudActivitySnapshot,
   CloudDeviceInfo,
+  CloudSessionSummary,
   ConfiguredEgressInfo,
   CordisHardcodeWarning,
+  EgressUpsertInput,
   GemAccountInfo,
   LoginFlowState,
   LoginFlowStatus,
@@ -24,21 +31,27 @@ import type {
   PoolStatusSnapshot,
   QuotaState,
   QuotaWindow,
+  RefreshPolicyState,
   SharedEgressGroup
 } from './protocol'
 
 const STORAGE_STATE_KEY = 'hachimiQuotaState'
-const DEFAULT_POLL_MINUTES = 5
-const MIN_POLL_MINUTES = 1
-const MAX_POLL_MINUTES = 60
+export const DEFAULT_POLL_MINUTES = 30
+export const MIN_POLL_MINUTES = 0
+export const MAX_POLL_MINUTES = 60
+export const MAX_EFFECTIVE_POLL_MINUTES = 90
+export const POLL_SETTINGS_SCHEMA_VERSION = 2
+export const DEFAULT_STAGGER_RANGE_MS: [number, number] = [1500, 3000]
+const DAY_MS = 24 * 60 * 60 * 1000
 const DEFAULT_MAX_CONCURRENT = 14
 const DEFAULT_LOGIN_TIMEOUT_MS = 180_000
-const MAX_POOL_QUOTA_CONCURRENCY = 2
 
 const VALID_EMAIL_RE = /^[^\s@\/\\\x00-\x1f\x7f]+@[^\s@\/\\\x00-\x1f\x7f]+\.[^\s@\/\\\x00-\x1f\x7f]+$/
 const VALID_EGRESS_ID_RE = /^[a-zA-Z0-9._-]{1,64}$/
 
 interface PersistedQuotaData {
+  pollSettingsSchemaVersion?: number
+  userPollIntervalMinutes?: number | null
   selectedAccount: string | null
   accounts?: GemAccountInfo[]
   selectionMode?: PoolMode
@@ -49,6 +62,10 @@ interface PersistedQuotaData {
   quotaByAccount?: Record<string, AccountQuotaSummary>
   cacheByAccount: Record<string, AccountQuotaSnapshot>
   cloudCacheByAccount: Record<string, CloudActivitySnapshot>
+  activeDeviceCountByAccount?: Record<string, number>
+  lastSuccessAtMs?: number | null
+  consecutiveRateLimits?: number
+  backoffUntilMs?: number | null
   pool: PoolStatusSnapshot | null
 }
 
@@ -131,6 +148,8 @@ interface RawPoolMutationOutput {
   error?: unknown
   warnings?: unknown
   conflicts?: Array<{ accounts?: unknown; reason?: unknown; detail?: unknown }>
+  cleared?: unknown
+  count?: unknown
   status?: RawPoolStatusOutput
 }
 
@@ -144,6 +163,7 @@ interface RawSessionsOutput {
   activeCount?: unknown
   activeCheckMethod?: unknown
   recentActiveCount?: unknown
+  sessions?: unknown
   error?: unknown
 }
 
@@ -185,9 +205,14 @@ export interface WorkerDeps {
   runCli?: CliRunner
   spawnLogin?: LoginSpawner
   now?: () => number
+  rng?: () => number
+  sleep?: (ms: number) => Promise<void>
+  staggerRangeMs?: [number, number]
   schedulePolling?: boolean
+  setTimer?: (fn: () => void, ms: number) => ReturnType<typeof setTimeout>
+  clearTimer?: (handle: ReturnType<typeof setTimeout>) => void
   loginTimeoutMs?: number
-  /** Optional override for read-only cordis.patch.yml detection (null disables filesystem read). */
+  /** Optional override for cordis.patch.yml detection & one-click backup/fix (null disables filesystem access). */
   cordisPatchPath?: string | null
 }
 
@@ -203,13 +228,26 @@ function createIdleLoginFlow(): LoginFlowState {
   }
 }
 
+function createInitialRefreshPolicy(baseIntervalMinutes = DEFAULT_POLL_MINUTES): RefreshPolicyState {
+  return {
+    baseIntervalMinutes,
+    effectiveIntervalMinutes: baseIntervalMinutes,
+    activeDeviceCount: 0,
+    multiDeviceThrottled: false,
+    consecutiveRateLimits: 0,
+    backoffUntilMs: null,
+    lastSuccessAtMs: null,
+    nextRefreshAtMs: null
+  }
+}
+
 export function sanitizeText(raw: string): string {
   return String(raw || '')
     .replace(/Bearer\s+[A-Za-z0-9._~+/=-]+/gi, 'Bearer [REDACTED]')
     .replace(/\bya29\.[A-Za-z0-9._-]+\b/g, '[REDACTED_TOKEN]')
     .replace(/\b1\/\/[A-Za-z0-9._-]+\b/g, '[REDACTED_REFRESH]')
     .replace(
-      /(["']?(?:access_token|refresh_token|client_secret|password|proxy_pass|auth)["']?\s*[:=]\s*["']?)([^"'\s,}]+)/gi,
+      /(["']?(?:access_token|refresh_token|client_secret|password|proxy_pass|username|auth)["']?\s*[:=]\s*["']?)([^"'\s,}]+)/gi,
       '$1[REDACTED]'
     )
     .trim()
@@ -233,68 +271,137 @@ export function validateCallbackInput(raw: string): string | null {
   return trimmed
 }
 
-/**
- * Purely read-only inspection of `~/.dsh/profiles/acp/cordis.patch.yml` to detect whether
- * `dsh-hachimi-acp` hardcodes `account` or `egressId` (which would override panel switching).
- * Never modifies the file and never surfaces any account/credential value.
- */
-export function detectCordisHardcodeWarning(cordisPath?: string | null): CordisHardcodeWarning | null {
-  if (cordisPath === null) return null
-  const targetPath = cordisPath || join(homedir(), '.dsh', 'profiles', 'acp', 'cordis.patch.yml')
-  if (!existsSync(targetPath)) return null
-
-  let content: string
-  try {
-    content = readFileSync(targetPath, 'utf8')
-  } catch {
-    return null
+export function isValidLiteralIpv4(raw: string): boolean {
+  const parts = String(raw || '').trim().split('.')
+  if (parts.length !== 4) return false
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part) || (part.length > 1 && part.startsWith('0'))) return false
+    const n = Number(part)
+    if (!Number.isInteger(n) || n < 0 || n > 255) return false
   }
+  return true
+}
 
-  const lines = content.split(/\r?\n/)
+export function isRateLimitError(errorText: string | null | undefined): boolean {
+  const msg = String(errorText || '')
+  if (!msg) return false
+  return (
+    /\b(?:http\s*)?429\b/i.test(msg) ||
+    /\bRESOURCE_EXHAUSTED\b/i.test(msg) ||
+    /\btoo\s+many\s+requests\b/i.test(msg) ||
+    /\brate[\s_-]*limit(?:ed|s)?\b/i.test(msg) ||
+    /\bgrpc[-_ ]?status\s*[:=]\s*8\b/i.test(msg) ||
+    /限流|并发上限|并发限制/i.test(msg)
+  )
+}
+
+export function computeEffectivePollIntervalMinutes(
+  baseMinutes: number,
+  activeDeviceCount: number
+): { effectiveMinutes: number; multiDeviceThrottled: boolean } {
+  const base = clampPollMinutes(baseMinutes)
+  if (base <= 0) {
+    return { effectiveMinutes: 0, multiDeviceThrottled: false }
+  }
+  const devices = Number.isFinite(activeDeviceCount) && activeDeviceCount > 0 ? Math.trunc(activeDeviceCount) : 0
+  if (devices >= 3) {
+    return {
+      effectiveMinutes: Math.min(MAX_EFFECTIVE_POLL_MINUTES, Math.round(base * 2)),
+      multiDeviceThrottled: true
+    }
+  }
+  if (devices === 2) {
+    return {
+      effectiveMinutes: Math.min(MAX_EFFECTIVE_POLL_MINUTES, Math.round(base * 1.5)),
+      multiDeviceThrottled: true
+    }
+  }
+  return {
+    effectiveMinutes: Math.min(MAX_EFFECTIVE_POLL_MINUTES, base),
+    multiDeviceThrottled: false
+  }
+}
+
+export function computeJitteredDelayMs(baseMs: number, rng: () => number = Math.random): number {
+  if (!Number.isFinite(baseMs) || baseMs <= 0) return 0
+  const raw = rng()
+  const u = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5
+  return Math.max(1000, Math.round(baseMs * (0.8 + u * 0.4)))
+}
+
+export function computeStaggerDelayMs(
+  range: [number, number] = DEFAULT_STAGGER_RANGE_MS,
+  rng: () => number = Math.random
+): number {
+  const minMs = Math.max(0, Number(range[0]) || 0)
+  const maxMs = Math.max(minMs, Number(range[1]) || minMs)
+  if (maxMs <= 0) return 0
+  if (maxMs === minMs) return Math.round(minMs)
+  const raw = rng()
+  const u = Number.isFinite(raw) ? Math.max(0, Math.min(1, raw)) : 0.5
+  return Math.round(minMs + u * (maxMs - minMs))
+}
+
+export function computeRateLimitBackoffMinutes(consecutiveCount: number): number {
+  if (!Number.isFinite(consecutiveCount) || consecutiveCount <= 0) return 0
+  if (consecutiveCount === 1) return 45
+  if (consecutiveCount === 2) return 60
+  return 90
+}
+
+export function countActiveDevices24h(devices: readonly CloudDeviceInfo[], nowMs: number): number {
+  if (!Array.isArray(devices) || devices.length === 0) return 0
+  const withTimestamp = devices.filter((d) => Number.isFinite(d.updatedAtMs) && d.updatedAtMs > 0)
+  if (withTimestamp.length === 0) return devices.length
+  return withTimestamp.filter((d) => nowMs - d.updatedAtMs <= DAY_MS).length
+}
+
+function stripYamlInlineComment(val: string): string {
+  let out = ''
+  let inSingle = false
+  let inDouble = false
+  for (let i = 0; i < val.length; i++) {
+    const ch = val[i]
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle
+    } else if (ch === '"' && !inSingle) {
+      inDouble = !inDouble
+    } else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(val[i - 1]))) {
+      break
+    }
+    out += ch
+  }
+  return out.trim()
+}
+
+function isNonEmptyYamlScalar(rawVal: string): boolean {
+  const cleaned = stripYamlInlineComment(rawVal)
+  if (!cleaned || cleaned === '~' || cleaned.toLowerCase() === 'null') return false
+  const unquoted =
+    (cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))
+      ? cleaned.slice(1, -1).trim()
+      : cleaned
+  return unquoted.length > 0
+}
+
+function findCordisHardcodedLineIndices(lines: string[]): { indices: number[]; fields: string[] } {
   let inTargetPlugin = false
   let targetItemIndent = -1
   let inConfigBlock = false
   let configIndent = -1
+  const indices: number[] = []
   const foundFields = new Set<string>()
 
-  const stripInlineComment = (val: string): string => {
-    let out = ''
-    let inSingle = false
-    let inDouble = false
-    for (let i = 0; i < val.length; i++) {
-      const ch = val[i]
-      if (ch === "'" && !inDouble) {
-        inSingle = !inSingle
-      } else if (ch === '"' && !inSingle) {
-        inDouble = !inDouble
-      } else if (ch === '#' && !inSingle && !inDouble && (i === 0 || /\s/.test(val[i - 1]))) {
-        break
-      }
-      out += ch
-    }
-    return out.trim()
-  }
-
-  const isNonEmptyYamlScalar = (rawVal: string): boolean => {
-    const cleaned = stripInlineComment(rawVal)
-    if (!cleaned || cleaned === '~' || cleaned.toLowerCase() === 'null') return false
-    const unquoted =
-      (cleaned.startsWith('"') && cleaned.endsWith('"')) || (cleaned.startsWith("'") && cleaned.endsWith("'"))
-        ? cleaned.slice(1, -1).trim()
-        : cleaned
-    return unquoted.length > 0
-  }
-
-  for (const rawLine of lines) {
+  for (let i = 0; i < lines.length; i++) {
+    const rawLine = lines[i]
     if (!rawLine.trim() || /^\s*#/.test(rawLine)) continue
     const indentMatch = rawLine.match(/^(\s*)/)
     const indent = indentMatch ? indentMatch[1].length : 0
     const trimmed = rawLine.trim()
 
-    // Check for entry of `- id: dsh-hachimi-acp` or `id: dsh-hachimi-acp`
     const idMatch = trimmed.match(/^(?:-\s+)?id:\s*(.+)$/)
     if (idMatch) {
-      const idVal = stripInlineComment(idMatch[1]).replace(/^['"]|['"]$/g, '')
+      const idVal = stripYamlInlineComment(idMatch[1]).replace(/^['"]|['"]$/g, '')
       if (idVal === 'dsh-hachimi-acp') {
         inTargetPlugin = true
         targetItemIndent = indent
@@ -310,7 +417,6 @@ export function detectCordisHardcodeWarning(cordisPath?: string | null): CordisH
 
     if (!inTargetPlugin) continue
 
-    // Left the target plugin item if indentation drops back to/above item indent (or starts sibling list item)
     if (indent < targetItemIndent || (indent === targetItemIndent && trimmed.startsWith('-'))) {
       inTargetPlugin = false
       inConfigBlock = false
@@ -331,16 +437,107 @@ export function detectCordisHardcodeWarning(cordisPath?: string | null): CordisH
       const fieldMatch = trimmed.match(/^(account|egressId):\s*(.+)$/)
       if (fieldMatch && isNonEmptyYamlScalar(fieldMatch[2])) {
         foundFields.add(fieldMatch[1])
+        indices.push(i)
       }
     }
   }
 
-  if (foundFields.size === 0) return null
-  const fields = [...foundFields]
+  return { indices, fields: [...foundFields] }
+}
+
+/**
+ * Purely read-only inspection of `~/.dsh/profiles/acp/cordis.patch.yml` to detect whether
+ * `dsh-hachimi-acp` hardcodes `account` or `egressId` (which would override panel switching).
+ * Never modifies the file and never surfaces any account/credential value.
+ */
+export function detectCordisHardcodeWarning(cordisPath?: string | null): CordisHardcodeWarning | null {
+  if (cordisPath === null) return null
+  const targetPath = cordisPath || join(homedir(), '.dsh', 'profiles', 'acp', 'cordis.patch.yml')
+  if (!existsSync(targetPath)) return null
+
+  let content: string
+  try {
+    content = readFileSync(targetPath, 'utf8')
+  } catch {
+    return null
+  }
+
+  const { fields } = findCordisHardcodedLineIndices(content.split(/\r?\n/))
+  if (fields.length === 0) return null
   return {
     filePath: '~/.dsh/profiles/acp/cordis.patch.yml',
     fields,
-    message: `检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 ${fields.join(' / ')}，建议注释掉以免覆盖面板切换。`
+    message: `检测到 ~/.dsh/profiles/acp/cordis.patch.yml 的 dsh-hachimi-acp 硬编码了 ${fields.join(' / ')}，建议备份并注释以免覆盖面板切换。`
+  }
+}
+
+function formatBackupTimestamp(nowMs: number): string {
+  const d = new Date(nowMs)
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getUTCFullYear()}${pad(d.getUTCMonth() + 1)}${pad(d.getUTCDate())}-${pad(d.getUTCHours())}${pad(d.getUTCMinutes())}${pad(d.getUTCSeconds())}`
+}
+
+/**
+ * Backup `cordis.patch.yml` to `<path>.bak-<timestamp>` and atomically comment out ONLY
+ * hardcoded `account` / `egressId` lines inside `dsh-hachimi-acp`'s `config:` block.
+ */
+export function backupAndCommentCordisHardcode(
+  cordisPath?: string | null,
+  nowMs: number = Date.now()
+): { ok: true; changed: boolean; backupPath: string | null; commentedFields: string[] } {
+  if (cordisPath === null) {
+    throw new Error('当前环境禁用了 cordis.patch.yml 文件访问')
+  }
+  const targetPath = cordisPath || join(homedir(), '.dsh', 'profiles', 'acp', 'cordis.patch.yml')
+  if (!existsSync(targetPath)) {
+    throw new Error('未找到 ~/.dsh/profiles/acp/cordis.patch.yml')
+  }
+  const original = readFileSync(targetPath, 'utf8')
+  const eol = original.includes('\r\n') ? '\r\n' : '\n'
+  const lines = original.split(/\r?\n/)
+  const { indices, fields } = findCordisHardcodedLineIndices(lines)
+  if (indices.length === 0) {
+    return { ok: true, changed: false, backupPath: null, commentedFields: [] }
+  }
+
+  const backupPath = `${targetPath}.bak-${formatBackupTimestamp(nowMs)}`
+  copyFileSync(targetPath, backupPath)
+  try {
+    const mode = statSync(targetPath).mode & 0o777
+    if (process.platform !== 'win32') chmodSync(backupPath, mode)
+  } catch {
+    // Ignore permission sync errors on non-POSIX filesystems.
+  }
+
+  const indexSet = new Set(indices)
+  const nextLines = lines.map((line, idx) => {
+    if (!indexSet.has(idx)) return line
+    const m = line.match(/^(\s*)(.*)$/)
+    const indent = m ? m[1] : ''
+    const rest = m ? m[2] : line
+    return `${indent}# ${rest}`
+  })
+
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${randomBytes(4).toString('hex')}`
+  const origMode = (() => {
+    try {
+      return statSync(targetPath).mode & 0o777
+    } catch {
+      return 0o600
+    }
+  })()
+  writeFileSync(tmpPath, nextLines.join(eol), { mode: origMode })
+  try {
+    if (process.platform !== 'win32') chmodSync(tmpPath, origMode)
+  } catch {
+    // Ignore chmod failure.
+  }
+  renameSync(tmpPath, targetPath)
+  return {
+    ok: true,
+    changed: true,
+    backupPath,
+    commentedFields: fields
   }
 }
 
@@ -542,10 +739,13 @@ export function defaultSpawnLogin(
   }
 }
 
-function clampPollMinutes(value: unknown): number {
+export function clampPollMinutes(value: unknown): number {
+  if (value === undefined || value === null || value === '') return DEFAULT_POLL_MINUTES
   const n = Number(value)
   if (!Number.isFinite(n)) return DEFAULT_POLL_MINUTES
-  return Math.max(MIN_POLL_MINUTES, Math.min(MAX_POLL_MINUTES, Math.round(n)))
+  const rounded = Math.round(n)
+  if (rounded <= 0) return 0
+  return Math.max(MIN_POLL_MINUTES, Math.min(MAX_POLL_MINUTES, rounded))
 }
 
 function parseJsonSafe<T>(text: string): T | null {
@@ -870,6 +1070,25 @@ export function normalizeCloudActivity(
   const chatCountRaw = sessionsOk ? toFiniteNumber(rawSessions?.chatCount) : null
   const activeCountRaw = sessionsOk ? toFiniteNumber(rawSessions?.activeCount) : null
   const recentCountRaw = sessionsOk ? toFiniteNumber(rawSessions?.recentActiveCount) : null
+  const sessions: CloudSessionSummary[] = []
+  if (sessionsOk && Array.isArray(rawSessions?.sessions)) {
+    for (const item of rawSessions.sessions.slice(0, 10)) {
+      if (!item || typeof item !== 'object') continue
+      const rec = item as Record<string, unknown>
+      const cid = toOptionalString(rec.cid)
+      if (!cid) continue
+      const title = toOptionalString(rec.title) ?? '(未命名会话)'
+      const status = toOptionalString(rec.status) ?? 'idle'
+      const updatedRaw = toFiniteNumber(rec.updatedAtMs)
+      sessions.push({
+        cid: cid.slice(0, 80),
+        title: title.replace(/\s+/g, ' ').slice(0, 72),
+        status,
+        updatedAtMs: updatedRaw !== null && updatedRaw > 0 ? Math.trunc(updatedRaw) : 0,
+        deviceHost: toOptionalString(rec.deviceHost)?.slice(0, 48) ?? null
+      })
+    }
+  }
   const sessionsError = sessionsOk
     ? null
     : sanitizeText(toOptionalString(rawSessions?.error) || sessionsFallbackErr || '无法获取云端会话摘要')
@@ -897,6 +1116,7 @@ export function normalizeCloudActivity(
       ? Math.trunc(deviceCountRaw)
       : devices.length
     : null
+  const activeDeviceCount24h = devicesOk ? countActiveDevices24h(devices, nowMs) : 0
   const devicesError = devicesOk
     ? null
     : sanitizeText(toOptionalString(rawDevices?.error) || devicesFallbackErr || '无法获取已注册设备')
@@ -912,9 +1132,11 @@ export function normalizeCloudActivity(
     activeCount: activeCountRaw !== null && activeCountRaw >= 0 ? Math.trunc(activeCountRaw) : null,
     activeCheckMethod: sessionsOk ? toOptionalString(rawSessions?.activeCheckMethod) : null,
     recentActiveCount: recentCountRaw !== null && recentCountRaw >= 0 ? Math.trunc(recentCountRaw) : null,
+    sessions,
     sessionsError,
     devicesOk,
     deviceCount,
+    activeDeviceCount24h,
     devices,
     devicesError
   }
@@ -997,23 +1219,6 @@ export function makeLoadingQuotaSummary(
     updatedAtMs: prev?.updatedAtMs ?? null,
     error: null
   }
-}
-
-async function runWithConcurrency<T>(
-  items: readonly T[],
-  limit: number,
-  worker: (item: T) => Promise<void>
-): Promise<void> {
-  if (items.length === 0) return
-  const concurrency = Math.max(1, Math.min(limit, items.length))
-  let nextIndex = 0
-  const runners = Array.from({ length: concurrency }, async () => {
-    while (nextIndex < items.length) {
-      const idx = nextIndex++
-      await worker(items[idx])
-    }
-  })
-  await Promise.all(runners)
 }
 
 export function buildStatusBarItem(state: QuotaState): {
@@ -1125,6 +1330,21 @@ function readPersistedCloudActivity(raw: unknown): CloudActivitySnapshot | null 
           toolDeclCount: typeof d.toolDeclCount === 'number' ? d.toolDeclCount : 0
         }))
     : []
+  const sessions: CloudSessionSummary[] = Array.isArray(rec.sessions)
+    ? rec.sessions
+        .filter((s): s is CloudSessionSummary => Boolean(s && typeof s === 'object' && typeof s.cid === 'string'))
+        .map((s) => ({
+          cid: s.cid,
+          title: typeof s.title === 'string' ? s.title : '(未命名会话)',
+          status: typeof s.status === 'string' ? s.status : 'idle',
+          updatedAtMs: typeof s.updatedAtMs === 'number' ? s.updatedAtMs : 0,
+          deviceHost: typeof s.deviceHost === 'string' ? s.deviceHost : null
+        }))
+    : []
+  const activeDeviceCount24h =
+    typeof rec.activeDeviceCount24h === 'number' && Number.isFinite(rec.activeDeviceCount24h)
+      ? Math.max(0, Math.trunc(rec.activeDeviceCount24h))
+      : countActiveDevices24h(devices, rec.fetchedAtMs)
   return {
     account: rec.account,
     fetchedAtMs: rec.fetchedAtMs,
@@ -1136,9 +1356,11 @@ function readPersistedCloudActivity(raw: unknown): CloudActivitySnapshot | null 
     activeCount: typeof rec.activeCount === 'number' ? rec.activeCount : null,
     activeCheckMethod: typeof rec.activeCheckMethod === 'string' ? rec.activeCheckMethod : null,
     recentActiveCount: typeof rec.recentActiveCount === 'number' ? rec.recentActiveCount : null,
+    sessions,
     sessionsError: typeof rec.sessionsError === 'string' ? rec.sessionsError : null,
     devicesOk: Boolean(rec.devicesOk),
     deviceCount: typeof rec.deviceCount === 'number' ? rec.deviceCount : null,
+    activeDeviceCount24h,
     devices,
     devicesError: typeof rec.devicesError === 'string' ? rec.devicesError : null
   }
@@ -1172,6 +1394,11 @@ function readPersisted(raw: unknown): PersistedQuotaData {
     return { selectedAccount: null, cacheByAccount: {}, cloudCacheByAccount: {}, pool: null }
   }
   const rec = raw as Record<string, unknown>
+  const pollSettingsSchemaVersion = toFiniteNumber(rec.pollSettingsSchemaVersion) ?? 1
+  const userPollIntervalMinutes =
+    rec.userPollIntervalMinutes !== undefined && rec.userPollIntervalMinutes !== null
+      ? clampPollMinutes(rec.userPollIntervalMinutes)
+      : null
   const selectedAccount =
     typeof rec.selectedAccount === 'string' && rec.selectedAccount.trim()
       ? rec.selectedAccount.trim()
@@ -1194,6 +1421,18 @@ function readPersisted(raw: unknown): PersistedQuotaData {
       if (parsed) {
         cloudCacheByAccount[key] = parsed
       }
+    }
+  }
+  const activeDeviceCountByAccount: Record<string, number> = {}
+  for (const [acct, cloud] of Object.entries(cloudCacheByAccount)) {
+    if (cloud.devicesOk) {
+      activeDeviceCountByAccount[acct] = cloud.activeDeviceCount24h
+    }
+  }
+  if (rec.activeDeviceCountByAccount && typeof rec.activeDeviceCountByAccount === 'object') {
+    for (const [k, v] of Object.entries(rec.activeDeviceCountByAccount as Record<string, unknown>)) {
+      const n = toFiniteNumber(v)
+      if (n !== null && n >= 0) activeDeviceCountByAccount[k] = Math.trunc(n)
     }
   }
   const pool = readPersistedPool(rec.pool)
@@ -1238,7 +1477,8 @@ function readPersisted(raw: unknown): PersistedQuotaData {
           }
         }
       }
-      const derivedUsed = fallbackUsed ?? (fallbackRem !== null ? Math.round(Math.max(0, 100 - fallbackRem) * 10) / 10 : null)
+      const derivedUsed =
+        fallbackUsed ?? (fallbackRem !== null ? Math.round(Math.max(0, 100 - fallbackRem) * 10) / 10 : null)
       if (derivedUsed === null) return null
       return {
         usedPercent: derivedUsed,
@@ -1282,7 +1522,18 @@ function readPersisted(raw: unknown): PersistedQuotaData {
     }
   }
 
+  const lastSuccessAtMs =
+    toFiniteNumber(rec.lastSuccessAtMs) ??
+    (() => {
+      const okTimes = Object.values(cacheByAccount)
+        .filter((s) => s.ok && s.fetchedAtMs > 0)
+        .map((s) => s.fetchedAtMs)
+      return okTimes.length > 0 ? Math.max(...okTimes) : null
+    })()
+
   return {
+    pollSettingsSchemaVersion,
+    userPollIntervalMinutes,
     selectedAccount,
     ...(accounts ? { accounts } : {}),
     ...(selectionMode ? { selectionMode } : {}),
@@ -1293,6 +1544,10 @@ function readPersisted(raw: unknown): PersistedQuotaData {
     ...(Object.keys(quotaByAccount).length > 0 ? { quotaByAccount } : {}),
     cacheByAccount,
     cloudCacheByAccount,
+    activeDeviceCountByAccount,
+    lastSuccessAtMs,
+    consecutiveRateLimits: Math.max(0, Math.trunc(toFiniteNumber(rec.consecutiveRateLimits) ?? 0)),
+    backoffUntilMs: toFiniteNumber(rec.backoffUntilMs),
     pool
   }
 }
@@ -1304,7 +1559,6 @@ function pickSelectedAccount(
 ): { selected: string | null; active: string | null } {
   const activeEntry = accounts.find((a) => a.active) ?? null
   const active = activeEntry?.account ?? null
-  // In pool mode, preserve whichever account the user is inspecting in the panel.
   if (selectionMode === 'pool' && previousSelected && accounts.some((a) => a.account === previousSelected)) {
     return { selected: previousSelected, active }
   }
@@ -1340,6 +1594,7 @@ function cloneCloudActivity(cloud: CloudActivitySnapshot | null): CloudActivityS
   if (!cloud) return null
   return {
     ...cloud,
+    sessions: cloud.sessions.map((s) => ({ ...s })),
     devices: cloud.devices.map((d) => ({ ...d }))
   }
 }
@@ -1349,6 +1604,7 @@ function cloneState(state: QuotaState): QuotaState {
   for (const [k, v] of Object.entries(state.cloudCacheByAccount)) {
     cloudCacheByAccount[k] = {
       ...v,
+      sessions: v.sessions.map((s) => ({ ...s })),
       devices: v.devices.map((d) => ({ ...d }))
     }
   }
@@ -1379,7 +1635,9 @@ function cloneState(state: QuotaState): QuotaState {
     snapshot: state.snapshot ? { ...state.snapshot } : null,
     cloudActivity: cloneCloudActivity(state.cloudActivity),
     cloudCacheByAccount,
-    pool: clonePool(state.pool)
+    activeDeviceCountByAccount: { ...state.activeDeviceCountByAccount },
+    pool: clonePool(state.pool),
+    refreshPolicy: { ...state.refreshPolicy }
   }
 }
 
@@ -1391,22 +1649,38 @@ function extractAuthUrlFromText(chunk: string): string | null {
   return null
 }
 
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    const t = setTimeout(resolve, ms)
+    if (typeof (t as { unref?: () => void }).unref === 'function') {
+      ;(t as { unref: () => void }).unref()
+    }
+  })
+}
+
 export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}) {
   const runCli = deps.runCli ?? defaultRunCli
   const spawnLogin = deps.spawnLogin ?? defaultSpawnLogin
   const now = deps.now ?? (() => Date.now())
+  const rng = deps.rng ?? Math.random
+  const sleep = deps.sleep ?? defaultSleep
+  const staggerRangeMs = deps.staggerRangeMs ?? DEFAULT_STAGGER_RANGE_MS
   const schedulePolling = deps.schedulePolling ?? true
+  const setTimer = deps.setTimer ?? ((fn, ms) => setTimeout(fn, ms))
+  const clearTimer = deps.clearTimer ?? ((handle) => clearTimeout(handle))
   const loginTimeoutMs = deps.loginTimeoutMs ?? DEFAULT_LOGIN_TIMEOUT_MS
   const cordisPatchPath = deps.cordisPatchPath
 
   let disposed = false
-  let pollTimer: ReturnType<typeof setInterval> | null = null
+  let pollTimer: ReturnType<typeof setTimeout> | null = null
   let initialized = false
   let initPromise: Promise<void> | null = null
   let requestSeq = 0
-  let inflightQuotaAccount: string | null = null
+  let inflightQuotaBatchKey: string | null = null
   let inflightQuotaPromise: Promise<void> | null = null
   let statusQueue: Promise<void> = Promise.resolve()
+  let pollSettingsSchemaVersion = POLL_SETTINGS_SCHEMA_VERSION
+  let explicitPollOverride: number | null = null
 
   let activeLogin: {
     child: LoginChildHandle
@@ -1433,17 +1707,23 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     cacheByAccount: {},
     cloudActivity: null,
     cloudCacheByAccount: {},
+    activeDeviceCountByAccount: {},
+    cloudQueryingAccount: null,
     pool: null,
+    refreshPolicy: createInitialRefreshPolicy(DEFAULT_POLL_MINUTES),
     refreshing: false,
     switchingTo: null,
+    busyAction: null,
     pollIntervalMinutes: DEFAULT_POLL_MINUTES,
-    lastError: null
+    lastError: null,
+    lastNotice: null
   }
 
-  async function readConfig(): Promise<{
+  async function readConfig(options: { allowV05Migration?: boolean } = {}): Promise<{
     pollIntervalMinutes: number
     gemCliPath: string
     hachimiRoot: string | null
+    migratedLegacyDefault: boolean
   }> {
     let rawSettings: Record<string, unknown> = {}
     try {
@@ -1451,13 +1731,118 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     } catch {
       rawSettings = {}
     }
-    const pollIntervalMinutes = clampPollMinutes(rawSettings.pollIntervalMinutes)
+    let migratedLegacyDefault = false
+    let pollIntervalMinutes: number
+    if (explicitPollOverride !== null) {
+      pollIntervalMinutes = explicitPollOverride
+    } else if (options.allowV05Migration && pollSettingsSchemaVersion < POLL_SETTINGS_SCHEMA_VERSION) {
+      // Smooth one-time migration from legacy v0.4 default (5 minutes) -> v0.5 default (30 minutes).
+      if (rawSettings.pollIntervalMinutes === 5 || rawSettings.pollIntervalMinutes === undefined) {
+        pollIntervalMinutes = DEFAULT_POLL_MINUTES
+        migratedLegacyDefault = rawSettings.pollIntervalMinutes === 5
+        if (migratedLegacyDefault) {
+          try {
+            await orca.settings.set('pollIntervalMinutes', DEFAULT_POLL_MINUTES)
+          } catch {
+            // Ignore when host settings store is read-only or mocked.
+          }
+        }
+      } else {
+        pollIntervalMinutes = clampPollMinutes(rawSettings.pollIntervalMinutes)
+      }
+      pollSettingsSchemaVersion = POLL_SETTINGS_SCHEMA_VERSION
+    } else {
+      pollIntervalMinutes = clampPollMinutes(rawSettings.pollIntervalMinutes)
+    }
+
     const cliSetting = typeof rawSettings.gemCliPath === 'string' ? rawSettings.gemCliPath.trim() : ''
     const rootSetting = typeof rawSettings.hachimiRoot === 'string' ? rawSettings.hachimiRoot.trim() : ''
     return {
       pollIntervalMinutes,
       gemCliPath: resolveGemCliPath(cliSetting),
-      hachimiRoot: rootSetting ? expandHome(rootSetting) : null
+      hachimiRoot: rootSetting ? expandHome(rootSetting) : null,
+      migratedLegacyDefault
+    }
+  }
+
+  function resolveActiveDeviceCountForCurrentMode(): number {
+    if (state.selectionMode === 'pool') {
+      const targets = state.enabledAccounts.length > 0 ? state.enabledAccounts : state.selectedAccount ? [state.selectedAccount] : []
+      let maxDevices = 0
+      for (const acct of targets) {
+        const count = state.activeDeviceCountByAccount[acct] ?? 0
+        if (count > maxDevices) maxDevices = count
+      }
+      return maxDevices
+    }
+    return state.selectedAccount ? state.activeDeviceCountByAccount[state.selectedAccount] ?? 0 : 0
+  }
+
+  function syncRefreshPolicy(): void {
+    const activeDevices = resolveActiveDeviceCountForCurrentMode()
+    const { effectiveMinutes, multiDeviceThrottled } = computeEffectivePollIntervalMinutes(
+      state.pollIntervalMinutes,
+      activeDevices
+    )
+    const nowMs = now()
+    if (state.refreshPolicy.backoffUntilMs !== null && state.refreshPolicy.backoffUntilMs <= nowMs) {
+      state.refreshPolicy.backoffUntilMs = null
+    }
+    state.refreshPolicy = {
+      ...state.refreshPolicy,
+      baseIntervalMinutes: state.pollIntervalMinutes,
+      effectiveIntervalMinutes: effectiveMinutes,
+      activeDeviceCount: activeDevices,
+      multiDeviceThrottled
+    }
+  }
+
+  function clearPollTimer(): void {
+    if (pollTimer !== null) {
+      clearTimer(pollTimer)
+      pollTimer = null
+    }
+  }
+
+  function scheduleNextTimer(customDelayMs?: number | null): void {
+    clearPollTimer()
+    syncRefreshPolicy()
+    if (disposed) return
+
+    const effectiveMinutes = state.refreshPolicy.effectiveIntervalMinutes
+    if (effectiveMinutes <= 0) {
+      state.refreshPolicy.nextRefreshAtMs = null
+      return
+    }
+
+    const nowMs = now()
+    let delayMs: number
+    if (state.refreshPolicy.backoffUntilMs !== null && state.refreshPolicy.backoffUntilMs > nowMs) {
+      delayMs = Math.max(1000, state.refreshPolicy.backoffUntilMs - nowMs)
+    } else if (typeof customDelayMs === 'number' && Number.isFinite(customDelayMs) && customDelayMs > 0) {
+      delayMs = Math.max(1000, Math.round(customDelayMs))
+    } else {
+      delayMs = computeJitteredDelayMs(effectiveMinutes * 60_000, rng)
+    }
+
+    state.refreshPolicy.nextRefreshAtMs = nowMs + delayMs
+    if (!schedulePolling) return
+
+    pollTimer = setTimer(() => {
+      pollTimer = null
+      if (disposed || state.switchingTo) {
+        if (!disposed) scheduleNextTimer()
+        return
+      }
+      void refreshSelected({ reloadAccounts: true }).finally(() => {
+        if (!disposed) {
+          scheduleNextTimer()
+          emitState()
+        }
+      })
+    }, delayMs)
+    if (pollTimer && typeof (pollTimer as { unref?: () => void }).unref === 'function') {
+      ;(pollTimer as { unref: () => void }).unref()
     }
   }
 
@@ -1489,16 +1874,28 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       state.enabledAccounts,
       state.requireIndependentEgress
     )
+    syncRefreshPolicy()
   }
 
   async function persist(): Promise<void> {
     if (disposed) return
     try {
-      // Never persist live loginFlow across restarts.
+      // Never persist live loginFlow or any credential/token fields across restarts.
       const payload: PersistedQuotaData = {
+        pollSettingsSchemaVersion,
+        userPollIntervalMinutes: explicitPollOverride,
         selectedAccount: state.selectedAccount,
+        accounts: state.accounts,
+        selectionMode: state.selectionMode,
+        enabledAccounts: state.enabledAccounts,
+        configuredEgresses: state.configuredEgresses,
+        quotaByAccount: state.quotaByAccount,
         cacheByAccount: state.cacheByAccount,
         cloudCacheByAccount: state.cloudCacheByAccount,
+        activeDeviceCountByAccount: state.activeDeviceCountByAccount,
+        lastSuccessAtMs: state.refreshPolicy.lastSuccessAtMs,
+        consecutiveRateLimits: state.refreshPolicy.consecutiveRateLimits,
+        backoffUntilMs: state.refreshPolicy.backoffUntilMs,
         pool: state.pool
       }
       await orca.storage.set(STORAGE_STATE_KEY, payload)
@@ -1532,22 +1929,6 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     void pushStatusBar()
   }
 
-  function rescheduleTimer(): void {
-    if (!schedulePolling || disposed) return
-    if (pollTimer) {
-      clearInterval(pollTimer)
-      pollTimer = null
-    }
-    const intervalMs = state.pollIntervalMinutes * 60_000
-    pollTimer = setInterval(() => {
-      if (disposed || state.switchingTo) return
-      void refreshSelected()
-    }, intervalMs)
-    if (typeof (pollTimer as { unref?: () => void }).unref === 'function') {
-      ;(pollTimer as { unref: () => void }).unref()
-    }
-  }
-
   async function loadAccountsFromCli(cfg: {
     gemCliPath: string
     hachimiRoot: string | null
@@ -1572,7 +1953,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
   }
 
   /**
-   * Purely local scan of pool mode, leases, cooldowns, and independent egress health.
+   * Purely local scan of pool mode, leases, cooldowns, and egress health.
    * NEVER triggers any network request.
    */
   async function loadPoolStatusFromCli(cfg: {
@@ -1653,53 +2034,123 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     state.snapshot = selected ? state.cacheByAccount[selected] ?? null : null
     state.cloudActivity = selected ? state.cloudCacheByAccount[selected] ?? null : null
     state.lastError = null
+    syncRefreshPolicy()
     await persist()
     emitState()
     return cloneState(state)
   }
 
-  async function fetchCloudActivityForSelected(
-    targetAccount: string,
-    cfg: { gemCliPath: string; hachimiRoot: string | null }
-  ): Promise<CloudActivitySnapshot> {
-    const [sessSettled, devSettled] = await Promise.allSettled([
-      runCli(['sessions', '--account', targetAccount, '--limit', '5', '--max-pages', '10', '--json'], {
-        timeoutMs: 25_000,
-        gemCliPath: cfg.gemCliPath,
-        hachimiRoot: cfg.hachimiRoot
-      }),
-      runCli(['devices', '--account', targetAccount, '--json'], {
-        timeoutMs: 15_000,
-        gemCliPath: cfg.gemCliPath,
-        hachimiRoot: cfg.hachimiRoot
-      })
-    ])
-
-    let rawSessions: RawSessionsOutput | null = null
-    let sessErr: string | null = null
-    if (sessSettled.status === 'fulfilled') {
-      const r = sessSettled.value
-      rawSessions = parseJsonSafe<RawSessionsOutput>(r.stdout)
-      if (!rawSessions || r.code !== 0) {
-        sessErr = r.stderr.trim() || (r.code !== 0 ? `sessions exited with code ${r.code}` : '无法解析云端会话输出')
-      }
-    } else {
-      sessErr = sessSettled.reason instanceof Error ? sessSettled.reason.message : String(sessSettled.reason)
+  /**
+   * On-demand cross-device sessions + desktop devices query for ONE account only.
+   * NEVER called by background polling or quota refresh!
+   */
+  async function queryCloudActivity(accountInput?: string | null): Promise<QuotaState> {
+    await ensureInitialized()
+    const rawTarget = accountInput ? validateEmailInput(accountInput) : state.selectedAccount
+    if (!rawTarget) {
+      state.lastError = accountInput ? '账号邮箱格式无效' : '当前无选定账号可查询跨设备会话'
+      emitState()
+      return cloneState(state)
+    }
+    if (state.accounts.length > 0 && !state.accounts.some((a) => a.account === rawTarget)) {
+      state.lastError = `未找到账号：${rawTarget}`
+      emitState()
+      return cloneState(state)
     }
 
-    let rawDevices: RawDevicesOutput | null = null
-    let devErr: string | null = null
-    if (devSettled.status === 'fulfilled') {
-      const r = devSettled.value
-      rawDevices = parseJsonSafe<RawDevicesOutput>(r.stdout)
-      if (!rawDevices || r.code !== 0) {
-        devErr = r.stderr.trim() || (r.code !== 0 ? `devices exited with code ${r.code}` : '无法解析设备列表输出')
-      }
-    } else {
-      devErr = devSettled.reason instanceof Error ? devSettled.reason.message : String(devSettled.reason)
-    }
+    const cfg = await readConfig()
+    state.selectedAccount = rawTarget
+    state.snapshot = state.cacheByAccount[rawTarget] ?? state.snapshot
+    state.cloudQueryingAccount = rawTarget
+    state.lastError = null
+    emitState()
 
-    return normalizeCloudActivity(targetAccount, rawSessions, sessErr, rawDevices, devErr, now())
+    try {
+      const [sessSettled, devSettled] = await Promise.allSettled([
+        runCli(['sessions', '--account', rawTarget, '--limit', '10', '--max-pages', '10', '--json'], {
+          timeoutMs: 25_000,
+          gemCliPath: cfg.gemCliPath,
+          hachimiRoot: cfg.hachimiRoot
+        }),
+        runCli(['devices', '--account', rawTarget, '--json'], {
+          timeoutMs: 15_000,
+          gemCliPath: cfg.gemCliPath,
+          hachimiRoot: cfg.hachimiRoot
+        })
+      ])
+
+      let rawSessions: RawSessionsOutput | null = null
+      let sessErr: string | null = null
+      if (sessSettled.status === 'fulfilled') {
+        const r = sessSettled.value
+        rawSessions = parseJsonSafe<RawSessionsOutput>(r.stdout)
+        if (!rawSessions || r.code !== 0) {
+          sessErr = r.stderr.trim() || (r.code !== 0 ? `sessions exited with code ${r.code}` : '无法解析云端会话输出')
+        }
+      } else {
+        sessErr = sessSettled.reason instanceof Error ? sessSettled.reason.message : String(sessSettled.reason)
+      }
+
+      let rawDevices: RawDevicesOutput | null = null
+      let devErr: string | null = null
+      if (devSettled.status === 'fulfilled') {
+        const r = devSettled.value
+        rawDevices = parseJsonSafe<RawDevicesOutput>(r.stdout)
+        if (!rawDevices || r.code !== 0) {
+          devErr = r.stderr.trim() || (r.code !== 0 ? `devices exited with code ${r.code}` : '无法解析设备列表输出')
+        }
+      } else {
+        devErr = devSettled.reason instanceof Error ? devSettled.reason.message : String(devSettled.reason)
+      }
+
+      const cloud = normalizeCloudActivity(rawTarget, rawSessions, sessErr, rawDevices, devErr, now())
+      const prevCloud = state.cloudCacheByAccount[rawTarget] ?? null
+      const merged: CloudActivitySnapshot = {
+        ...cloud,
+        ...(!cloud.sessionsOk && prevCloud?.sessionsOk
+          ? {
+              sessionsOk: true,
+              totalCount: prevCloud.totalCount,
+              agentCount: prevCloud.agentCount,
+              chatCount: prevCloud.chatCount,
+              truncated: prevCloud.truncated,
+              activeCount: prevCloud.activeCount,
+              activeCheckMethod: prevCloud.activeCheckMethod,
+              recentActiveCount: prevCloud.recentActiveCount,
+              sessions: prevCloud.sessions,
+              sessionsError: cloud.sessionsError
+            }
+          : {}),
+        ...(!cloud.devicesOk && prevCloud?.devicesOk
+          ? {
+              devicesOk: true,
+              deviceCount: prevCloud.deviceCount,
+              activeDeviceCount24h: prevCloud.activeDeviceCount24h,
+              devices: prevCloud.devices,
+              devicesError: cloud.devicesError
+            }
+          : {})
+      }
+
+      state.cloudCacheByAccount[rawTarget] = merged
+      state.cloudActivity = merged
+      if (cloud.devicesOk) {
+        const prevEffective = state.refreshPolicy.effectiveIntervalMinutes
+        state.activeDeviceCountByAccount[rawTarget] = cloud.activeDeviceCount24h
+        syncRefreshPolicy()
+        if (state.refreshPolicy.effectiveIntervalMinutes !== prevEffective) {
+          scheduleNextTimer()
+        }
+      }
+      if (!cloud.sessionsOk && !cloud.devicesOk) {
+        state.lastError = cloud.sessionsError || cloud.devicesError || '查询跨设备会话与设备失败'
+      }
+      await persist()
+    } finally {
+      state.cloudQueryingAccount = null
+      emitState()
+    }
+    return cloneState(state)
   }
 
   function resolveQuotaPollTargets(explicitTargets?: string[] | null): string[] {
@@ -1728,7 +2179,6 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
         seen.add(acct)
         deduped.push(acct)
       }
-      // Prioritize the currently inspected account first when it is part of the enabled pool.
       if (state.selectedAccount && seen.has(state.selectedAccount)) {
         return [state.selectedAccount, ...deduped.filter((a) => a !== state.selectedAccount)]
       }
@@ -1737,12 +2187,26 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     return state.selectedAccount ? [state.selectedAccount] : []
   }
 
+  function applyRateLimitBackoff(): void {
+    const nextCount = state.refreshPolicy.consecutiveRateLimits + 1
+    const backoffMinutes = computeRateLimitBackoffMinutes(nextCount)
+    state.refreshPolicy.consecutiveRateLimits = nextCount
+    state.refreshPolicy.backoffUntilMs = now() + backoffMinutes * 60_000
+    scheduleNextTimer()
+  }
+
+  function clearRateLimitBackoff(successAtMs: number): void {
+    state.refreshPolicy.consecutiveRateLimits = 0
+    state.refreshPolicy.backoffUntilMs = null
+    state.refreshPolicy.lastSuccessAtMs = successAtMs
+  }
+
   async function fetchSingleAccountQuota(
     targetAccount: string,
     cfg: { gemCliPath: string; hachimiRoot: string | null },
     seq: number,
     options: { checkSelectedAccount?: boolean } = {}
-  ): Promise<AccountQuotaSnapshot | null> {
+  ): Promise<{ snapshot: AccountQuotaSnapshot | null; rateLimited: boolean }> {
     let res: CliRunnerResult
     try {
       res = await runCli(['quota', '--account', targetAccount, '--json'], {
@@ -1757,8 +2221,10 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
         stderr: err instanceof Error ? err.message : String(err)
       }
     }
-    if (disposed || seq !== requestSeq) return null
-    if (options.checkSelectedAccount && state.selectedAccount !== targetAccount) return null
+    if (disposed || seq !== requestSeq) return { snapshot: null, rateLimited: false }
+    if (options.checkSelectedAccount && state.selectedAccount !== targetAccount) {
+      return { snapshot: null, rateLimited: false }
+    }
 
     const parsed = parseJsonSafe<RawQuotaOutput>(res.stdout)
     const fallbackErr =
@@ -1769,69 +2235,76 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
 
     if (snapshot.ok) {
       state.cacheByAccount[targetAccount] = snapshot
+      clearRateLimitBackoff(snapshot.fetchedAtMs)
       if (state.selectedAccount === targetAccount) {
         state.snapshot = snapshot
         state.lastError = null
       }
-    } else if (state.selectedAccount === targetAccount) {
+      return { snapshot, rateLimited: false }
+    }
+
+    const rateLimited = isRateLimitError(snapshot.error)
+    if (rateLimited) {
+      applyRateLimitBackoff()
+    }
+    if (state.selectedAccount === targetAccount) {
       state.lastError = snapshot.error
       if (!state.snapshot || state.snapshot.account !== targetAccount) {
         state.snapshot = snapshot
       }
     }
-    return snapshot
+    return { snapshot, rateLimited }
   }
 
-  async function fetchQuotaAndCloudBatch(
+  /**
+   * Fetch lightweight quota strictly serially with random stagger between accounts.
+   * Stops immediately on 429 / RESOURCE_EXHAUSTED and activates exponential backoff.
+   * NEVER calls `sessions` or `devices`.
+   */
+  async function fetchQuotaBatchSerial(
     quotaTargets: string[],
-    cloudAccount: string | null,
-    seq: number
+    seq: number,
+    prevSummaries: Map<string, AccountQuotaSummary | null>
   ): Promise<void> {
     const cfg = await readConfig()
     const checkSelected = state.selectionMode === 'single' && quotaTargets.length === 1
-    const cloudPromise = cloudAccount
-      ? fetchCloudActivityForSelected(cloudAccount, cfg).catch(() => null)
-      : Promise.resolve(null)
 
-    const quotaPromise = runWithConcurrency(quotaTargets, MAX_POOL_QUOTA_CONCURRENCY, async (acct) => {
-      await fetchSingleAccountQuota(acct, cfg, seq, { checkSelectedAccount: checkSelected })
-    })
-
-    const [, cloud] = await Promise.all([quotaPromise, cloudPromise])
-    if (disposed || seq !== requestSeq) {
-      return
-    }
-
-    // Cloud sessions/devices degrade completely independently and NEVER break quota display.
-    if (cloud && cloudAccount && state.selectedAccount === cloudAccount) {
-      const prevCloud = state.cloudCacheByAccount[cloudAccount] ?? null
-      const merged: CloudActivitySnapshot = {
-        ...cloud,
-        ...(!cloud.sessionsOk && prevCloud?.sessionsOk
-          ? {
-              sessionsOk: true,
-              totalCount: prevCloud.totalCount,
-              agentCount: prevCloud.agentCount,
-              chatCount: prevCloud.chatCount,
-              truncated: prevCloud.truncated,
-              activeCount: prevCloud.activeCount,
-              activeCheckMethod: prevCloud.activeCheckMethod,
-              recentActiveCount: prevCloud.recentActiveCount,
-              sessionsError: cloud.sessionsError
-            }
-          : {}),
-        ...(!cloud.devicesOk && prevCloud?.devicesOk
-          ? {
-              devicesOk: true,
-              deviceCount: prevCloud.deviceCount,
-              devices: prevCloud.devices,
-              devicesError: cloud.devicesError
-            }
-          : {})
+    for (let i = 0; i < quotaTargets.length; i++) {
+      if (disposed || seq !== requestSeq) return
+      if (i > 0) {
+        const delayMs = computeStaggerDelayMs(staggerRangeMs, rng)
+        if (delayMs > 0) {
+          await sleep(delayMs)
+        }
+        if (disposed || seq !== requestSeq) return
       }
-      state.cloudCacheByAccount[cloudAccount] = merged
-      state.cloudActivity = merged
+
+      const acct = quotaTargets[i]
+      const { rateLimited } = await fetchSingleAccountQuota(acct, cfg, seq, {
+        checkSelectedAccount: checkSelected
+      })
+      if (disposed || seq !== requestSeq) return
+
+      if (rateLimited) {
+        // Restore loading placeholders for any remaining accounts we skipped due to rate-limit backoff.
+        for (let j = i + 1; j < quotaTargets.length; j++) {
+          const skipped = quotaTargets[j]
+          const prev = prevSummaries.get(skipped) ?? null
+          if (prev) {
+            state.quotaByAccount[skipped] = prev
+          } else {
+            delete state.quotaByAccount[skipped]
+          }
+        }
+        break
+      }
+      // Emit progressive per-card updates during serial pool refresh.
+      if (quotaTargets.length > 1 && i < quotaTargets.length - 1) {
+        emitState()
+      }
     }
+
+    if (disposed || seq !== requestSeq) return
     await persist()
   }
 
@@ -1842,7 +2315,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     const cfg = await readConfig()
     if (cfg.pollIntervalMinutes !== state.pollIntervalMinutes) {
       state.pollIntervalMinutes = cfg.pollIntervalMinutes
-      rescheduleTimer()
+      scheduleNextTimer()
     }
 
     if (options.reloadAccounts !== false) {
@@ -1873,8 +2346,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     }
 
     const quotaTargets = resolveQuotaPollTargets(options.quotaTargetsOverride)
-    const cloudAccount = state.selectedAccount
-    if (quotaTargets.length === 0 && !cloudAccount) {
+    if (quotaTargets.length === 0) {
       state.snapshot = null
       state.cloudActivity = null
       state.refreshing = false
@@ -1883,25 +2355,29 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       return cloneState(state)
     }
 
-    const batchKey = `${state.selectionMode}:${cloudAccount ?? ''}:${quotaTargets.join(',')}`
-    if (inflightQuotaPromise && inflightQuotaAccount === batchKey) {
+    const batchKey = `${state.selectionMode}:${quotaTargets.join(',')}`
+    if (inflightQuotaPromise && inflightQuotaBatchKey === batchKey) {
       await inflightQuotaPromise
       return cloneState(state)
     }
 
     const seq = ++requestSeq
-    inflightQuotaAccount = batchKey
+    inflightQuotaBatchKey = batchKey
     state.refreshing = true
+    const prevSummaries = new Map<string, AccountQuotaSummary | null>()
     for (const acct of quotaTargets) {
-      state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, state.quotaByAccount[acct])
+      const prev = state.quotaByAccount[acct] ?? null
+      prevSummaries.set(acct, prev)
+      state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, prev)
     }
     emitState()
 
-    const job = fetchQuotaAndCloudBatch(quotaTargets, cloudAccount, seq).finally(() => {
+    const job = fetchQuotaBatchSerial(quotaTargets, seq, prevSummaries).finally(() => {
       if (seq === requestSeq) {
         state.refreshing = false
-        inflightQuotaAccount = null
+        inflightQuotaBatchKey = null
         inflightQuotaPromise = null
+        syncRefreshPolicy()
         emitState()
       }
     })
@@ -1911,8 +2387,40 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
   }
 
   /**
+   * Independent single-card lightweight quota refresh (`quota.refreshAccount`).
+   * Queries ONLY that 1 account, NEVER triggers full-pool refresh or sessions/devices.
+   */
+  async function refreshAccount(accountInput: string): Promise<QuotaState> {
+    await ensureInitialized()
+    const target = validateEmailInput(accountInput)
+    if (!target) {
+      state.lastError = '账号邮箱格式无效'
+      emitState()
+      return cloneState(state)
+    }
+    if (state.accounts.length > 0 && !state.accounts.some((a) => a.account === target)) {
+      state.lastError = `未找到账号：${target}`
+      emitState()
+      return cloneState(state)
+    }
+
+    const cfg = await readConfig()
+    const prev = state.quotaByAccount[target] ?? null
+    state.quotaByAccount[target] = makeLoadingQuotaSummary(target, prev)
+    state.lastError = null
+    emitState()
+
+    const seq = ++requestSeq
+    await fetchSingleAccountQuota(target, cfg, seq, { checkSelectedAccount: false })
+    syncRefreshPolicy()
+    await persist()
+    emitState()
+    return cloneState(state)
+  }
+
+  /**
    * Switch to single-account mode (`gem auth use <email>` + `gem pool disable`),
-   * inspect that account, and poll ONLY that single account.
+   * inspect that account, and poll lightweight quota ONLY for that single account.
    */
   async function setSingleAccount(accountInput: string): Promise<QuotaState> {
     await ensureInitialized()
@@ -1934,6 +2442,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     const cfg = await readConfig()
     state.switchingTo = target
     state.lastError = null
+    state.lastNotice = null
     emitState()
 
     const useRes = await runCli(['auth', 'use', target], {
@@ -1963,9 +2472,8 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       state.pool = { ...state.pool, mode: 'single' }
     }
 
-    // Invalidate any previous account's in-flight poll so it cannot overwrite the newly selected account.
     requestSeq += 1
-    inflightQuotaAccount = null
+    inflightQuotaBatchKey = null
     inflightQuotaPromise = null
 
     state.accounts = state.accounts.map((a) => ({
@@ -1988,7 +2496,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
 
   /**
    * Enable or update multi-account concurrent pool mode (`gem pool enable --accounts ...`).
-   * Strictly enforces independent egress validation and NEVER makes any network request.
+   * Backfills lightweight quota ONLY for newly checked or uncached accounts, strictly serially with stagger.
    */
   async function setPoolMode(rawEnabledAccounts: string[]): Promise<QuotaState> {
     await ensureInitialized()
@@ -2055,28 +2563,27 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     syncDerivedPoolState()
     await persist()
 
-    // Backfill quota ONLY for newly checked or uncached enabled pool accounts (zero sessions/devices calls, zero unchecked account calls).
     const accountsToBackfill = state.enabledAccounts.filter(
       (acct) => !prevEnabledSet.has(acct) || state.quotaByAccount[acct]?.status !== 'ok'
     )
     if (accountsToBackfill.length > 0) {
       const seq = ++requestSeq
+      const prevSummaries = new Map<string, AccountQuotaSummary | null>()
       for (const acct of accountsToBackfill) {
-        state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, state.quotaByAccount[acct])
+        const prev = state.quotaByAccount[acct] ?? null
+        prevSummaries.set(acct, prev)
+        state.quotaByAccount[acct] = makeLoadingQuotaSummary(acct, prev)
       }
       emitState()
-      await runWithConcurrency(accountsToBackfill, MAX_POOL_QUOTA_CONCURRENCY, async (acct) => {
-        await fetchSingleAccountQuota(acct, cfg, seq)
-      })
-      await persist()
+      await fetchQuotaBatchSerial(accountsToBackfill, seq, prevSummaries)
     }
     emitState()
     return cloneState(state)
   }
 
   /**
-   * Inspect a single account in the details view and poll ONLY that account (quota + sessions/devices),
-   * without changing pool selection or active-account.json.
+   * Change ONLY the inspected account in the panel (uses cached snapshot & cached cloud data;
+   * NEVER triggers heavy cloud sessions/devices queries automatically).
    */
   async function inspectAccount(accountInput: string): Promise<QuotaState> {
     await ensureInitialized()
@@ -2095,18 +2602,344 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
       }
     }
 
-    requestSeq += 1
-    inflightQuotaAccount = null
-    inflightQuotaPromise = null
-
     state.selectedAccount = target
     state.snapshot = state.cacheByAccount[target] ?? null
     state.cloudActivity = state.cloudCacheByAccount[target] ?? null
     state.lastError = null
+    syncRefreshPolicy()
     await persist()
     emitState()
+    return cloneState(state)
+  }
 
-    return refreshSelected({ reloadAccounts: false, quotaTargetsOverride: [target] })
+  async function setAccountEgress(accountInput: string, egressIdInput: string): Promise<QuotaState> {
+    await ensureInitialized()
+    const account = validateEmailInput(accountInput)
+    const egressId = validateEgressIdInput(egressIdInput)
+    if (!account) {
+      state.lastError = '账号邮箱格式无效'
+      emitState()
+      return cloneState(state)
+    }
+    if (!egressId) {
+      state.lastError = '出口 ID 格式无效'
+      emitState()
+      return cloneState(state)
+    }
+
+    const cfg = await readConfig()
+    state.busyAction = `set-egress:${account}`
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      const res = await runCli(['auth', 'set-egress', account, '--egress', egressId, '--json'], {
+        timeoutMs: 12_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      const parsed = parseJsonSafe<{ ok?: boolean; error?: string }>(res.stdout)
+      if (res.code !== 0 || parsed?.ok === false) {
+        state.lastError = sanitizeText(parsed?.error || res.stderr.trim() || `改绑出口失败（${res.code}）`)
+        return cloneState(state)
+      }
+      await reloadLocalMetadata(cfg)
+      state.lastNotice = `已将 ${account} 改绑至出口 ${egressId}`
+      await persist()
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
+  }
+
+  async function removeAccount(accountInput: string): Promise<QuotaState> {
+    await ensureInitialized()
+    const account = validateEmailInput(accountInput)
+    if (!account) {
+      state.lastError = '账号邮箱格式无效'
+      emitState()
+      return cloneState(state)
+    }
+
+    const cfg = await readConfig()
+    state.busyAction = `remove:${account}`
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      const res = await runCli(['auth', 'remove', account, '--yes'], {
+        timeoutMs: 12_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      if (res.code !== 0) {
+        state.lastError = sanitizeText(res.stderr.trim() || res.stdout.trim() || `移除账号失败（${res.code}）`)
+        return cloneState(state)
+      }
+      delete state.cacheByAccount[account]
+      delete state.quotaByAccount[account]
+      delete state.cloudCacheByAccount[account]
+      delete state.activeDeviceCountByAccount[account]
+      const { accountsLoaded } = await reloadLocalMetadata(cfg)
+      if (accountsLoaded.ok) {
+        const prevSelected = state.selectedAccount === account ? null : state.selectedAccount
+        const { selected, active } = pickSelectedAccount(accountsLoaded.accounts, prevSelected, state.selectionMode)
+        state.selectedAccount = selected
+        state.activeAccount = active
+        state.snapshot = selected ? state.cacheByAccount[selected] ?? null : null
+        state.cloudActivity = selected ? state.cloudCacheByAccount[selected] ?? null : null
+      }
+      state.lastNotice = `已移除账号 ${account}`
+      syncRefreshPolicy()
+      await persist()
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
+  }
+
+  async function upsertEgress(input: EgressUpsertInput): Promise<QuotaState> {
+    await ensureInitialized()
+    const egressId = validateEgressIdInput(input?.egressId)
+    if (!egressId) {
+      state.lastError = '出口 ID 无效（仅支持 1-64 位字母、数字、._-）'
+      emitState()
+      return cloneState(state)
+    }
+    const type = input?.type === 'socks5' ? 'socks5' : input?.type === 'http-connect' ? 'http-connect' : null
+    if (!type) {
+      state.lastError = '代理类型仅支持 http-connect 或 socks5'
+      emitState()
+      return cloneState(state)
+    }
+    const host = String(input?.host || '').trim()
+    if (!isValidLiteralIpv4(host)) {
+      state.lastError = '代理主机必须为字面量 IPv4 地址'
+      emitState()
+      return cloneState(state)
+    }
+    const port = Number(input?.port)
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      state.lastError = '代理端口必须为 1–65535 的整数'
+      emitState()
+      return cloneState(state)
+    }
+
+    const args = ['egress', 'upsert', '--id', egressId, '--type', type, '--host', host, '--port', String(port)]
+    const region = toOptionalString(input?.region)
+    const tz = toOptionalString(input?.tz)
+    if (region) args.push('--region', region)
+    if (tz) args.push('--tz', tz)
+    if (type === 'socks5') {
+      if (typeof input?.username === 'string' && input.username.length > 0) {
+        args.push('--username', input.username)
+      }
+      if (typeof input?.password === 'string' && input.password.length > 0) {
+        args.push('--password', input.password)
+      }
+    }
+    args.push('--json')
+
+    const cfg = await readConfig()
+    state.busyAction = 'egress.upsert'
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      const res = await runCli(args, {
+        timeoutMs: 25_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      const parsed = parseJsonSafe<{ ok?: boolean; probedIp?: string; created?: boolean; error?: string }>(res.stdout)
+      if (res.code !== 0 || parsed?.ok === false) {
+        state.lastError = sanitizeText(parsed?.error || res.stderr.trim() || `出口探测或保存失败（${res.code}）`)
+        return cloneState(state)
+      }
+      await reloadLocalMetadata(cfg)
+      const ipText = parsed?.probedIp ? `（出口 IP ${parsed.probedIp}）` : ''
+      state.lastNotice = `${parsed?.created ? '已新增' : '已更新'}出口 ${egressId}${ipText}`
+      await persist()
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
+  }
+
+  async function updatePoolSettings(input: {
+    maxConcurrent?: number
+    requireIndependentEgress?: boolean
+  }): Promise<QuotaState> {
+    await ensureInitialized()
+    const args = ['pool', 'set']
+    if (input?.maxConcurrent !== undefined) {
+      const maxVal = Number(input.maxConcurrent)
+      if (!Number.isInteger(maxVal) || maxVal < 1 || maxVal > 15) {
+        state.lastError = '单账号并发上限必须为 1–15 的整数'
+        emitState()
+        return cloneState(state)
+      }
+      args.push('--max-concurrent', String(maxVal))
+    }
+    if (input?.requireIndependentEgress !== undefined) {
+      args.push('--require-independent-egress', input.requireIndependentEgress ? 'true' : 'false')
+    }
+    if (args.length === 2) {
+      return cloneState(state)
+    }
+    args.push('--json')
+
+    const cfg = await readConfig()
+    state.busyAction = 'pool.updateSettings'
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      const res = await runCli(args, {
+        timeoutMs: 10_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      const parsed = parseJsonSafe<RawPoolMutationOutput>(res.stdout)
+      if (res.code !== 0 || parsed?.ok === false) {
+        state.lastError = sanitizeText(
+          (typeof parsed?.error === 'string' && parsed.error) || res.stderr.trim() || `更新并发池设置失败（${res.code}）`
+        )
+        return cloneState(state)
+      }
+      const updatedPool =
+        (parsed?.status ? normalizePoolStatus(parsed.status, now()) : null) ??
+        (await loadPoolStatusFromCli(cfg))
+      if (updatedPool) {
+        state.pool = updatedPool
+      }
+      syncDerivedPoolState()
+      state.lastNotice = '已更新并发池配置'
+      await persist()
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
+  }
+
+  async function clearPoolCooldown(accountInput?: string | null): Promise<QuotaState> {
+    await ensureInitialized()
+    const args = ['pool', 'clear-cooldown']
+    if (accountInput) {
+      const valid = validateEmailInput(accountInput)
+      if (!valid) {
+        state.lastError = '账号邮箱格式无效'
+        emitState()
+        return cloneState(state)
+      }
+      args.push(valid)
+    }
+    args.push('--json')
+
+    const cfg = await readConfig()
+    state.busyAction = 'pool.clearCooldown'
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      const res = await runCli(args, {
+        timeoutMs: 10_000,
+        gemCliPath: cfg.gemCliPath,
+        hachimiRoot: cfg.hachimiRoot
+      })
+      const parsed = parseJsonSafe<RawPoolMutationOutput>(res.stdout)
+      if (res.code !== 0 || parsed?.ok === false) {
+        state.lastError = sanitizeText(
+          (typeof parsed?.error === 'string' && parsed.error) || res.stderr.trim() || `清除冷却失败（${res.code}）`
+        )
+        return cloneState(state)
+      }
+      const updatedPool =
+        (parsed?.status ? normalizePoolStatus(parsed.status, now()) : null) ??
+        (await loadPoolStatusFromCli(cfg))
+      if (updatedPool) {
+        state.pool = updatedPool
+      }
+      syncDerivedPoolState()
+      const clearedCount = toFiniteNumber(parsed?.count) ?? 0
+      state.lastNotice = clearedCount > 0 ? `已清除 ${clearedCount} 个账号的冷却态` : '当前无活跃冷却'
+      await persist()
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
+  }
+
+  async function setPollInterval(minutesInput: number): Promise<QuotaState> {
+    await ensureInitialized()
+    const n = Number(minutesInput)
+    if (!Number.isInteger(n) || n < MIN_POLL_MINUTES || n > MAX_POLL_MINUTES) {
+      state.lastError = '自动刷新间隔必须为 0（仅手动）或 1–60 分钟'
+      emitState()
+      return cloneState(state)
+    }
+    explicitPollOverride = n
+    pollSettingsSchemaVersion = POLL_SETTINGS_SCHEMA_VERSION
+    state.pollIntervalMinutes = n
+    state.lastError = null
+    try {
+      await orca.settings.set('pollIntervalMinutes', n)
+    } catch {
+      // Ignore if host settings store is read-only.
+    }
+    scheduleNextTimer()
+    state.lastNotice = n === 0 ? '已切换为仅手动刷新' : `已设置基础自动刷新间隔为 ${n} 分钟`
+    await persist()
+    emitState()
+    return cloneState(state)
+  }
+
+  async function fixCordisHardcode(): Promise<QuotaState> {
+    await ensureInitialized()
+    const cfg = await readConfig()
+    state.busyAction = 'cordis.fixHardcode'
+    state.lastError = null
+    state.lastNotice = null
+    emitState()
+    try {
+      // Ensure active-account.json is populated before commenting out cordis.patch.yml hardcoding.
+      const ensureAccount = state.selectedAccount || state.activeAccount || state.accounts[0]?.account || null
+      if (ensureAccount) {
+        const useRes = await runCli(['auth', 'use', ensureAccount], {
+          timeoutMs: 12_000,
+          gemCliPath: cfg.gemCliPath,
+          hachimiRoot: cfg.hachimiRoot
+        })
+        if (useRes.code !== 0) {
+          state.lastError = sanitizeText(
+            useRes.stderr.trim() || useRes.stdout.trim() || `写入 active-account.json 失败（${useRes.code}）`
+          )
+          return cloneState(state)
+        }
+        state.activeAccount = ensureAccount
+      }
+
+      const fixed = backupAndCommentCordisHardcode(cordisPatchPath, now())
+      state.cordisHardcodeWarning = detectCordisHardcodeWarning(cordisPatchPath)
+      if (fixed.changed && fixed.backupPath) {
+        state.lastNotice = `已备份至 ${basename(fixed.backupPath)} 并注释 ${fixed.commentedFields.join(' / ')}`
+      } else {
+        state.lastNotice = '未检测到需要注释的硬编码字段'
+      }
+      await persist()
+      return cloneState(state)
+    } catch (err) {
+      state.lastError = sanitizeText(err instanceof Error ? err.message : String(err))
+      return cloneState(state)
+    } finally {
+      state.busyAction = null
+      emitState()
+    }
   }
 
   function cleanupActiveLogin(): void {
@@ -2277,7 +3110,6 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
           error: null
         }
         emitState()
-        // Purely local reload of accounts & pool status (ZERO extra network requests).
         void reloadAccountsOnly()
       } else {
         const rawErr = stderrBuf.trim() || stdoutBuf.trim() || `登录进程异常退出（code=${code ?? 'null'}）`
@@ -2355,8 +3187,14 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     if (initialized) return Promise.resolve()
     if (initPromise) return initPromise
     initPromise = (async () => {
+      let hadStoredSchema = false
       try {
         const stored = readPersisted(await orca.storage.get(STORAGE_STATE_KEY))
+        hadStoredSchema = (stored.pollSettingsSchemaVersion ?? 1) >= POLL_SETTINGS_SCHEMA_VERSION
+        pollSettingsSchemaVersion = stored.pollSettingsSchemaVersion ?? 1
+        if (stored.userPollIntervalMinutes !== undefined && stored.userPollIntervalMinutes !== null) {
+          explicitPollOverride = stored.userPollIntervalMinutes
+        }
         state.selectedAccount = stored.selectedAccount
         state.cacheByAccount = stored.cacheByAccount
         state.quotaByAccount = stored.quotaByAccount ? { ...stored.quotaByAccount } : {}
@@ -2366,6 +3204,9 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
           }
         }
         state.cloudCacheByAccount = stored.cloudCacheByAccount
+        state.activeDeviceCountByAccount = stored.activeDeviceCountByAccount
+          ? { ...stored.activeDeviceCountByAccount }
+          : {}
         state.pool = stored.pool
         if (stored.accounts) state.accounts = stored.accounts
         if (stored.configuredEgresses) state.configuredEgresses = stored.configuredEgresses
@@ -2379,21 +3220,103 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
         state.cloudActivity = stored.selectedAccount
           ? stored.cloudCacheByAccount[stored.selectedAccount] ?? null
           : null
+        state.refreshPolicy.lastSuccessAtMs = stored.lastSuccessAtMs ?? null
+        state.refreshPolicy.consecutiveRateLimits = stored.consecutiveRateLimits ?? 0
+        state.refreshPolicy.backoffUntilMs = stored.backoffUntilMs ?? null
         syncDerivedPoolState(stored.configuredEgresses)
       } catch {
         // Ignore storage read failure on first run.
       }
-      const cfg = await readConfig()
+      const cfg = await readConfig({ allowV05Migration: !hadStoredSchema })
       state.pollIntervalMinutes = cfg.pollIntervalMinutes
+      syncRefreshPolicy()
       initialized = true
+      if (!hadStoredSchema || cfg.migratedLegacyDefault) {
+        await persist()
+      }
     })()
     return initPromise
   }
 
+  /**
+   * Cold start:
+   * 1. Immediately hydrate & emit persisted local cache so UI renders instantly.
+   * 2. Reload purely local disk metadata (accounts, pool, egresses, cordis check — ZERO network).
+   * 3. Apply restart debounce: if within `effectiveIntervalMs * 0.5` of last success, or manual-only,
+   *    or inside 429 backoff window, SKIP immediate network request and schedule next jittered timer.
+   */
   async function start(): Promise<void> {
     await ensureInitialized()
-    rescheduleTimer()
-    await refreshSelected({ reloadAccounts: true })
+    // Emit immediately from local cache for instant panel hydration.
+    emitState()
+
+    const cfg = await readConfig()
+    state.pollIntervalMinutes = cfg.pollIntervalMinutes
+    const { accountsLoaded } = await reloadLocalMetadata(cfg)
+    if (accountsLoaded.ok) {
+      const { selected, active } = pickSelectedAccount(
+        accountsLoaded.accounts,
+        state.selectedAccount,
+        state.selectionMode
+      )
+      state.selectedAccount = selected
+      state.activeAccount = active
+      state.snapshot = selected ? state.cacheByAccount[selected] ?? null : null
+      state.cloudActivity = selected ? state.cloudCacheByAccount[selected] ?? null : null
+    } else {
+      state.lastError = accountsLoaded.error
+    }
+
+    syncRefreshPolicy()
+    const effectiveMs = state.refreshPolicy.effectiveIntervalMinutes * 60_000
+    const nowMs = now()
+    const targets = resolveQuotaPollTargets()
+
+    if (effectiveMs <= 0) {
+      // Manual-only mode: never auto-poll on boot.
+      clearPollTimer()
+      state.refreshPolicy.nextRefreshAtMs = null
+      await persist()
+      emitState()
+      return
+    }
+
+    if (state.refreshPolicy.backoffUntilMs !== null && state.refreshPolicy.backoffUntilMs > nowMs) {
+      // Active 429 backoff: skip immediate fetch and schedule after backoff window.
+      scheduleNextTimer()
+      await persist()
+      emitState()
+      return
+    }
+
+    if (targets.length === 0) {
+      scheduleNextTimer()
+      await persist()
+      emitState()
+      return
+    }
+
+    // Restart debounce: if all targets have fresh cached snapshots younger than effectiveIntervalMs * 0.5,
+    // skip immediate network fetch and schedule next jittered timer for the remaining time.
+    const cachedTimes = targets.map((t) => (state.cacheByAccount[t]?.ok ? state.cacheByAccount[t].fetchedAtMs : 0))
+    const oldestFreshTargetMs =
+      cachedTimes.length > 0 && cachedTimes.every((ts) => ts > 0)
+        ? Math.min(...cachedTimes)
+        : (state.refreshPolicy.lastSuccessAtMs ?? 0)
+    const elapsedMs = oldestFreshTargetMs > 0 ? nowMs - oldestFreshTargetMs : Number.POSITIVE_INFINITY
+
+    if (elapsedMs >= 0 && elapsedMs < effectiveMs * 0.5) {
+      const remainingMs = Math.max(1000, effectiveMs - elapsedMs)
+      scheduleNextTimer(computeJitteredDelayMs(remainingMs, rng))
+      await persist()
+      emitState()
+      return
+    }
+
+    await refreshSelected({ reloadAccounts: false })
+    scheduleNextTimer()
+    await persist()
+    emitState()
   }
 
   async function getState(): Promise<QuotaState> {
@@ -2404,10 +3327,7 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
   function dispose(): void {
     disposed = true
     requestSeq += 1
-    if (pollTimer) {
-      clearInterval(pollTimer)
-      pollTimer = null
-    }
+    clearPollTimer()
     if (activeLogin) {
       activeLogin.cancelled = true
       cleanupActiveLogin()
@@ -2418,19 +3338,31 @@ export function createQuotaController(orca: OrcaWorkerApi, deps: WorkerDeps = {}
     start,
     getState,
     refreshSelected,
+    refreshAccount,
+    queryCloudActivity,
     reloadAccountsOnly,
     selectAccount: setSingleAccount,
     setSingleAccount,
     setPoolMode,
     inspectAccount,
+    setAccountEgress,
+    removeAccount,
+    upsertEgress,
+    updatePoolSettings,
+    clearPoolCooldown,
+    setPollInterval,
+    fixCordisHardcode,
     startLogin,
     submitLoginCallback,
     cancelLogin,
     onSettingsChanged: async () => {
+      explicitPollOverride = null
       const cfg = await readConfig()
       const changedInterval = cfg.pollIntervalMinutes !== state.pollIntervalMinutes
       state.pollIntervalMinutes = cfg.pollIntervalMinutes
-      if (changedInterval) rescheduleTimer()
+      syncRefreshPolicy()
+      if (changedInterval) scheduleNextTimer()
+      await persist()
       emitState()
     },
     dispose
@@ -2446,11 +3378,24 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.panels.handle('quota.getState', () => controller.getState())
   orca.panels.handle('quota.refresh', () => controller.refreshSelected({ reloadAccounts: true }))
+  orca.panels.handle('quota.refreshAccount', ({ account }) => controller.refreshAccount(account))
+  orca.panels.handle('cloud.query', (input) => controller.queryCloudActivity(input?.account))
   orca.panels.handle('account.reload', () => controller.reloadAccountsOnly())
   orca.panels.handle('account.select', ({ account }) => controller.setSingleAccount(account))
   orca.panels.handle('mode.setSingleAccount', ({ account }) => controller.setSingleAccount(account))
   orca.panels.handle('mode.setPoolMode', ({ enabledAccounts }) => controller.setPoolMode(enabledAccounts))
   orca.panels.handle('account.inspect', ({ account }) => controller.inspectAccount(account))
+  orca.panels.handle('account.setEgress', ({ account, egressId }) =>
+    controller.setAccountEgress(account, egressId)
+  )
+  orca.panels.handle('account.remove', ({ account }) => controller.removeAccount(account))
+  orca.panels.handle('egress.upsert', (input) => controller.upsertEgress(input))
+  orca.panels.handle('pool.updateSettings', (input) => controller.updatePoolSettings(input))
+  orca.panels.handle('pool.clearCooldown', (input) => controller.clearPoolCooldown(input?.account))
+  orca.panels.handle('settings.setPollInterval', ({ pollIntervalMinutes }) =>
+    controller.setPollInterval(pollIntervalMinutes)
+  )
+  orca.panels.handle('cordis.fixHardcode', () => controller.fixCordisHardcode())
   orca.panels.handle('login.start', (input) => controller.startLogin(input))
   orca.panels.handle('login.submitCallback', ({ input }) => controller.submitLoginCallback(input))
   orca.panels.handle('login.cancel', () => controller.cancelLogin())

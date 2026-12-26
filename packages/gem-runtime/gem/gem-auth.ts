@@ -30,7 +30,7 @@ import {
   resolveOrangeFingerDir,
   resolvePlaywrightModulePath,
 } from '../config.ts';
-import { loadGuardConfig } from '../guard-config.ts';
+import { guardExitIds, loadGuardConfig, loadGuardConfigFor } from '../guard-config.ts';
 import {
   httpsRequestViaProxy,
   JANUS_HTTP_USER_AGENT,
@@ -153,6 +153,13 @@ export interface RemoveGemAccountResult {
   removed: boolean;
   clearedActive: boolean;
   account: string;
+}
+
+export interface SetGemAccountEgressResult {
+  ok: true;
+  account: string;
+  previousEgressId: string | null;
+  egressId: string;
 }
 
 export interface ResolveGemAccountOptions {
@@ -402,6 +409,53 @@ export function removeGemAccount(root: string, account: string): RemoveGemAccoun
     clearedActive = clearActiveAccount(root);
   }
   return { removed, clearedActive, account: raw };
+}
+
+/**
+ * Rebind an authenticated account's `egressId` in `<root>/private/gem-homes/<account>/auth.json`
+ * using 0600 atomic write. Validates that both the account's auth.json and the target egressId
+ * in guard.json exist. Preserves all existing token/device fields and NEVER returns any token.
+ */
+export function setGemAccountEgress(
+  root: string,
+  account: string,
+  egressId: string,
+): SetGemAccountEgressResult {
+  const acct = String(account || '').trim();
+  if (!acct) {
+    throw new Error('gem-auth: account is required');
+  }
+  const targetEgress = String(egressId || '').trim();
+  if (!targetEgress) {
+    throw new Error('gem-auth: egressId is required');
+  }
+  const existing = readGemAuth(root, acct);
+  if (!existing?.account) {
+    throw new Error(`Account not found: ${acct}`);
+  }
+  const configuredIds = guardExitIds(root);
+  if (!configuredIds.includes(targetEgress)) {
+    throw new Error(`Egress "${targetEgress}" is not configured in guard.json`);
+  }
+  const guardCfg = loadGuardConfigFor(root, targetEgress);
+  if (!guardCfg) {
+    throw new Error(`Egress "${targetEgress}" could not be loaded from guard.json`);
+  }
+  const previousEgressId = typeof existing.egressId === 'string' && existing.egressId.trim()
+    ? existing.egressId.trim()
+    : null;
+  const updated: GemAuthRecord = {
+    ...existing,
+    egressId: guardCfg.egress.id,
+    updated_at: Date.now(),
+  };
+  writeGemAuth(root, existing.account, updated);
+  return {
+    ok: true,
+    account: existing.account,
+    previousEgressId,
+    egressId: guardCfg.egress.id,
+  };
 }
 
 function odonutCall(cmd: string, payload: Record<string, unknown>, timeout = 45000): unknown {
